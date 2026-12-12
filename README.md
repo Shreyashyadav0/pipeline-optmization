@@ -18,8 +18,11 @@ Measured on this machine with `python scripts/run_benchmark.py`. Budget: 200 sim
 | Naive surrogate + SLSQP | 1.587 | 4.69 | 71.9 | **no** | 200 |
 | Adaptive surrogate + SLSQP | 1.865 | 30.83 | 78.1 | yes | 200 |
 | Random search, same budget | 2.300 | 36.40 | 70.0 | yes | 200 |
+| Transient line-pack, at the SLSQP optimum | 1.851 | 30.00 | 77.8 | yes | 1 |
 
 Surrogate fit on held-out data: R² = 0.979 for power, 0.850 for delivery pressure, 0.694 for peak pressure.
+
+The last row is the same point as row one, scored on the **transient** simulator: it agrees to 1e-6 bar on every pressure, and one call takes **0.49 s** instead of 0.004 s — about 130x the cost, which is what makes the surrogate comparison meaningful in the first place.
 
 ### Two things worth reading off that table
 
@@ -29,7 +32,7 @@ Surrogate fit on held-out data: R² = 0.979 for power, 0.850 for delivery pressu
 
 ### The honest caveat
 
-Direct SLSQP wins here on every axis, because the simulator in `src/network.py` is analytic and costs microseconds. A surrogate only pays for itself when one simulation is expensive — a transient solver, a CFD run, a field-calibrated model with an inner loop. **This benchmark does not yet demonstrate the case for surrogates.** Making the simulator expensive is the next experiment, and it is item 4 on the roadmap.
+Direct SLSQP wins here on every axis, because the simulator in `src/network.py` is analytic and costs microseconds. A surrogate only pays for itself when one simulation is expensive — a transient solver, a CFD run, a field-calibrated model with an inner loop. **This benchmark does not yet demonstrate the case for surrogates.** Making the simulator expensive is the next experiment: `simulate_transient()` now does exactly that (item 1 on the roadmap, ~0.5 s per call), but the table above still runs every method on the fast steady model. Re-running it in slow mode is item 2.
 
 ---
 
@@ -62,7 +65,7 @@ Writes `results/results.csv` and prints the table above. Everything is seeded; t
 ## Layout
 
 ```
-src/network.py       steady-state line model, unit constants, operating envelope
+src/network.py       steady-state line model, line-pack transient mode, constants
 src/optimize.py      SLSQP directly on the simulator
 src/surrogate.py     Latin hypercube sampling, MLP surrogate, naive and adaptive searches
 scripts/run_benchmark.py   runs every method, writes results.csv

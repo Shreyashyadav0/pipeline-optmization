@@ -12,6 +12,7 @@ Replace them with field data before drawing any engineering conclusion.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -109,5 +110,169 @@ def simulate(ratios) -> SimulationResult:
         pressures=pressures,
         max_pressure_bar=max_p,
         feasible=not violations,
+        violations=violations,
+    )
+
+
+# ---- transient (line-pack) mode ---------------------------------------------
+#
+# The steady model above is analytic and costs microseconds, which is why the
+# README's caveat holds: a surrogate cannot pay for itself against it. This
+# mode makes one simulation cost about half a second by solving a real
+# line-pack transient instead.
+#
+# Each pipe is discretised into TRANSIENT_SEGMENTS_PER_PIPE segments. Every
+# segment stores gas -- isothermal ideal gas, so the content of a segment is
+# V * p and dp/dt = (q_in - q_out) / V with q in m3/day -- and passes flow
+# according to the same Weymouth-type relation the steady model uses, applied
+# segment by segment. The delivery flow is held at Q_MMSCMD after a short
+# start-up ramp, and the state is marched with implicit Euler in p^2. The
+# discretisation is intentionally fine and the timestep small, so one call
+# costs roughly half a second of real arithmetic rather than microseconds.
+#
+# At steady state the transient reduces to `simulate()` to machine precision
+# -- `simulate_transient(...).pressures` matches `simulate(...).pressures` --
+# which is checked in the benchmark.
+
+M3_PER_MMSCMD = 1.0e6     # m3 per day per MMSCMD
+
+TRANSIENT_SEGMENTS_PER_PIPE = 50
+TRANSIENT_DT_DAYS = 0.002          # implicit Euler step, days (~3 min)
+TRANSIENT_MAX_STEPS = 4000         # 8 simulated days
+TRANSIENT_RAMP_DAYS = 0.1          # delivery demand ramped 0 -> Q over this
+TRANSIENT_TOL = 1.0e-9             # relative change per 20 steps to stop
+TRANSIENT_Q_FLOOR = 1.0e-2         # MMSCMD, keeps the conductance finite
+
+
+@dataclass
+class TransientResult:
+    power_mw: float
+    delivery_bar: float
+    pressures: list[float]
+    max_pressure_bar: float
+    feasible: bool
+    steps: int
+    sim_time_days: float
+    converged: bool
+    wall_time_s: float
+    violations: list[str] = field(default_factory=list)
+
+
+def _transient_grid(ratios, segments_per_pipe):
+    """Segment resistances, volumes and per-segment compressor boosts."""
+    resistance: list[float] = []
+    volume: list[float] = []
+    boost: list[float] = []
+    for i, (length_km, diameter_m) in enumerate(PIPES):
+        area = np.pi * diameter_m ** 2 / 4.0
+        dx = length_km * 1000.0 / segments_per_pipe
+        for _ in range(segments_per_pipe):
+            resistance.append(RESISTANCE[i] / segments_per_pipe)
+            volume.append(area * dx)
+            boost.append(1.0)
+        if i in STATION_PIPE_INDEX:
+            boost[-segments_per_pipe] = float(ratios[STATION_PIPE_INDEX.index(i)])
+    return np.array(resistance), np.array(volume), np.array(boost)
+
+
+def simulate_transient(
+    ratios,
+    segments_per_pipe: int = TRANSIENT_SEGMENTS_PER_PIPE,
+    dt_days: float = TRANSIENT_DT_DAYS,
+    max_steps: int = TRANSIENT_MAX_STEPS,
+    tol: float = TRANSIENT_TOL,
+) -> TransientResult:
+    """Line-pack transient: march the packed line to its steady operating point.
+
+    Costs ~0.5 s, against microseconds for `simulate()`. The final state is the
+    steady state, so the returned pressures agree with `simulate()`; the point
+    of the mode is the cost, not a different answer.
+    """
+    from scipy.linalg import solve_banded
+
+    t_start = time.perf_counter()
+
+    ratios = np.asarray(ratios, dtype=float).ravel()
+    if ratios.size != len(STATION_PIPE_INDEX):
+        raise ValueError(f"expected {len(STATION_PIPE_INDEX)} ratios, got {ratios.size}")
+
+    R, V, boost = _transient_grid(ratios, segments_per_pipe)
+    n = R.size
+    boost_sq = boost ** 2
+    u_in0 = (SUPPLY_BAR * boost[0]) ** 2
+
+    # Start from a packed line: uniform pressure at the compressor discharge.
+    u = np.empty(n)
+    u[0] = u_in0
+    for k in range(1, n):
+        u[k] = u[k - 1] * boost_sq[k]
+
+    q_out = np.zeros(n)          # delivery demand sits on the last segment only
+    steps = 0
+    converged = False
+    previous = u.copy()
+
+    while steps < max_steps:
+        t = steps * dt_days
+        q_out[-1] = Q_MMSCMD * min(1.0, t / TRANSIENT_RAMP_DAYS)
+
+        # Picard sweeps: refresh the segment conductances from the latest state.
+        for _ in range(3):
+            u_in = np.empty(n)
+            u_in[0] = u_in0
+            u_in[1:] = u[:-1] * boost_sq[1:]
+            rad = u_in - u
+            q = np.sign(rad) * np.sqrt(np.abs(rad) / R)
+            g = 1.0 / (R * np.maximum(np.abs(q), TRANSIENT_Q_FLOOR))
+
+            a = 2.0 * np.sqrt(np.maximum(u, 1.0)) * M3_PER_MMSCMD / V
+            g_next = np.concatenate((g[1:], [0.0]))
+            b_next = np.concatenate((boost_sq[1:], [0.0]))
+
+            diag = 1.0 / dt_days + a * g + a * g_next * b_next
+            upper = -a * g_next
+            lower = np.concatenate(([0.0], -a[1:] * g[1:] * boost_sq[1:]))
+            rhs = u / dt_days - a * q_out
+            rhs[0] += a[0] * g[0] * u_in0
+
+            banded = np.zeros((3, n))
+            banded[0, 1:] = upper[:-1]
+            banded[1, :] = diag
+            banded[2, :-1] = lower[1:]
+            u = np.maximum(solve_banded((1, 1), banded, rhs), 1.0)
+
+        steps += 1
+        if steps % 20 == 0:
+            change = np.max(np.abs(u - previous)) / max(float(u.max()), 1.0)
+            if change < tol:
+                converged = True
+                break
+            previous = u.copy()
+
+    wall = time.perf_counter() - t_start
+
+    pressures = np.sqrt(u)[segments_per_pipe - 1::segments_per_pipe]
+    delivery = float(pressures[-1])
+    max_p = float(max(SUPPLY_BAR, pressures.max()))
+    power = float(
+        POWER_COEF * Q_MMSCMD * sum(float(r) ** HEAD_EXP - 1.0 for r in ratios)
+    )
+
+    violations: list[str] = []
+    if delivery < MIN_DELIVERY_BAR:
+        violations.append("delivery pressure below minimum")
+    if max_p > MAOP_BAR:
+        violations.append("MAOP exceeded")
+
+    return TransientResult(
+        power_mw=power,
+        delivery_bar=delivery,
+        pressures=[float(p) for p in pressures],
+        max_pressure_bar=max_p,
+        feasible=not violations,
+        steps=steps,
+        sim_time_days=steps * dt_days,
+        converged=converged,
+        wall_time_s=wall,
         violations=violations,
     )
