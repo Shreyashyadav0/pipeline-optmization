@@ -1,0 +1,5 @@
+method,power_mw,delivery_bar,max_pressure_bar,feasible,simulator_calls,wall_time_s,ratios,detail
+SLSQP on simulator,1.851066548130209,30.00000000000012,77.8049945515548,True,93,0.004764532999843141,[1.65573152 1.         1.        ],Optimization terminated successfully
+Surrogate + SLSQP (n=200),1.586598879899137,4.685467050700038,71.94143992616958,False,200,0.029830374999846754,[1.54603632 1.         1.        ],"surrogate R2: delivery_bar=0.850, max_pressure_bar=0.694, power_mw=0.979"
+Adaptive surrogate (n=200),1.8653489742405227,30.83030551512367,78.12889936075699,True,200,2.881393128999889,[1.66182128 1.         1.        ],"8 rounds, margin tightened to 1.00 bar"
+Random search (n=200),2.299507102937768,36.40261067881805,69.97856139611937,True,200,0.0014387430001079338,[1.50956935 1.21582937 1.03277882],best feasible of the sample
