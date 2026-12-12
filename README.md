@@ -37,8 +37,9 @@ Direct SLSQP wins here on every axis, because the simulator in `src/network.py` 
 
 This benchmark sits in the problem class reviewed in:
 
-> Arya, A. K., Jain, R., **Yadav, S.**, Bisht, S., & Gautam, S. (2021).
-> *Recent trends in gas pipeline optimization.* Materials Today: Proceedings.
+> Arya, A. K., Jain, R., **Yadav, S.**, Bisht, S., & Gautam, S. (2022).
+> *Recent trends in gas pipeline optimization.*
+> Materials Today: Proceedings, 57, 1455-1461.
 > DOI: 10.1016/j.matpr.2021.11.232
 
 That article is a review. It sets out the network topologies (linear, branched, cyclic), the flow and mass-balance equations that govern a compressor-station problem, and the split between deterministic methods (dynamic programming, generalised reduced gradient, linear programming) and stochastic ones (ant colony, particle swarm, genetic algorithms). It publishes no model and no dataset.
