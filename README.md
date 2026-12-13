@@ -10,31 +10,40 @@ This repo is a **scaffold and a benchmark**, not a study of any real pipeline. S
 
 ## Results
 
-Measured on this machine with `python scripts/run_benchmark.py`. Budget: 200 simulator calls for the model-free and surrogate methods.
+**Slow mode is the default.** Every method now runs against the transient line-pack solver, where one call costs about 0.5 s instead of microseconds. `python scripts/run_benchmark.py` reproduces this table; the budget is 100 calls because 200 calls at half a second each puts a single run past six minutes. One full run takes about three minutes.
 
-| Method | Power (MW) | Delivery (bar) | Peak (bar) | Feasible | Simulator calls |
-|---|---:|---:|---:|:---:|---:|
-| SLSQP directly on simulator | **1.851** | 30.00 | 77.8 | yes | 93 |
-| Naive surrogate + SLSQP | 1.587 | 4.69 | 71.9 | **no** | 200 |
-| Adaptive surrogate + SLSQP | 1.865 | 30.83 | 78.1 | yes | 200 |
-| Random search, same budget | 2.300 | 36.40 | 70.0 | yes | 200 |
-| Transient line-pack, at the SLSQP optimum | 1.851 | 30.00 | 77.8 | yes | 1 |
+| Method | Power (MW) | Delivery (bar) | Peak (bar) | Feasible | Simulator calls | Wall clock (s) |
+|---|---:|---:|---:|:---:|---:|---:|
+| SLSQP directly on simulator | **1.851** | 30.00 | 77.8 | yes | 137 | 66.0 |
+| Naive surrogate + SLSQP (n=100) | 1.567 | 1.00 | 71.6 | **no** | 100 | 36.3 |
+| Adaptive surrogate + SLSQP (n=100) | 1.956 | 35.75 | 80.2 | yes | 100 | 42.4 |
+| Random search, same budget (n=100) | 2.300 | 36.40 | 70.0 | yes | 100 | 40.5 |
+| Transient line-pack at the SLSQP optimum (check) | 1.851 | 30.00 | 77.8 | yes | 1 | 0.48 |
 
-Surrogate fit on held-out data: R² = 0.979 for power, 0.850 for delivery pressure, 0.694 for peak pressure.
+Surrogate fit on held-out data at n=100: R² = 0.982 for power, 0.900 for delivery pressure, 0.748 for peak pressure.
 
-The last row is the same point as row one, scored on the **transient** simulator: it agrees to 1e-6 bar on every pressure, and one call takes **0.49 s** instead of 0.004 s — about 130x the cost, which is what makes the surrogate comparison meaningful in the first place.
+Fast mode is still there for method development: `python scripts/run_benchmark.py --fast` runs the same methods on the analytic steady model with the 200-call budget.
 
-### Two things worth reading off that table
+| Method | Power (MW) | Delivery (bar) | Peak (bar) | Feasible | Simulator calls | Wall clock (s) |
+|---|---:|---:|---:|:---:|---:|---:|
+| SLSQP directly on simulator | **1.851** | 30.00 | 77.8 | yes | 93 | 0.003 |
+| Naive surrogate + SLSQP (n=200) | 1.587 | 4.69 | 71.9 | **no** | 200 | 0.024 |
+| Adaptive surrogate + SLSQP (n=200) | 1.865 | 30.83 | 78.1 | yes | 200 | 2.82 |
+| Random search, same budget (n=200) | 2.300 | 36.40 | 70.0 | yes | 200 | 0.001 |
 
-**1. The naive surrogate cheats.** It reports 1.587 MW — better than the true optimum — because it optimises its own error. It asks for a point the model believes delivers 30 bar, and the real network delivers 4.69. Peak-pressure prediction is the weak spot (R² = 0.69), and the optimiser walks straight into it. This is the standard failure mode of surrogate-based optimisation and it is why the final answer must always be scored on the simulator.
+Fast-mode R²: 0.979 power, 0.850 delivery, 0.694 peak.
 
-**2. The adaptive version recovers, and random search does not.** Asking for 6 bar of delivery headroom, scoring each round on the real simulator, and resampling locally around each proposal gets within 0.8% of the direct optimum inside the same 200-call budget. Random search with that budget is 24% worse.
+### Three things worth reading off the tables
+
+**1. The naive surrogate still cheats, and worse in slow mode.** It reports 1.567 MW — better than the true optimum — because it optimises its own error. It asks for a point the model believes delivers 30 bar, and the real line collapses to 1.00 bar. Peak-pressure prediction is the weak spot, and the optimiser walks straight into it. This is the standard failure mode of surrogate-based optimisation and it is why the final answer must always be scored on the simulator.
+
+**2. In slow mode the adaptive surrogate does win on wall clock — and only on wall clock.** 42.4 s against 66.0 s for direct SLSQP, a 36% saving, because it spends a fixed 100 calls while SLSQP needs 137. The price is real: 1.956 MW against 1.851, 5.7% more compression power, and it stops 5.7 bar above the delivery minimum instead of on it. At a 100-call budget the surrogate buys time, not quality. The fair statement is that the surrogate's advantage is bounded by how many calls the direct method needs, and here that is 1.4x, not the several-fold margin a surrogate needs to earn back its sampling and training cost.
+
+**3. Direct SLSQP costs 47% more calls in slow mode than in fast mode (137 against 93).** The transient stops on a relative change of 1e-9 per 20 steps, so its pressures carry about a microbar of noise and the constraint boundary is slightly fuzzy; SLSQP spends iterations re-confirming a direction. Feasibility is therefore judged to 1e-5 bar in both models (`PRESSURE_TOL`), because the two solvers disagree by 1.2e-6 bar at a converged point and without a tolerance the flag flips on that disagreement: the slow-mode optimum reads 29.999999999 bar on the transient and 29.999998844 on the steady model, one pass and one fail for the same operating point. The returned optimum is unchanged to four decimal places.
 
 ### The honest caveat
 
-Direct SLSQP wins here on every axis, because the simulator in `src/network.py` is analytic and costs microseconds. A surrogate only pays for itself when one simulation is expensive — a transient solver, a CFD run, a field-calibrated model with an inner loop. **This benchmark does not yet demonstrate the case for surrogates.** Making the simulator expensive is the next experiment: `simulate_transient()` now does exactly that (item 1 on the roadmap, ~0.5 s per call), but the table above still runs every method on the fast steady model. Re-running it in slow mode is item 2.
-
----
+Direct SLSQP still wins on solution quality, and on wall clock too whenever one simulation is cheap. What slow mode shows is narrower than "surrogates pay": at this problem size a surrogate pays back its sampling budget only if the direct method needs several times more calls than the surrogate's fixed budget, and here it needs only 1.4x. The 200-call fast-mode run is dominated by surrogate training time (2.8 s), not simulation, which is why call count was the only meaningful axis there.
 
 ## Related work
 
@@ -57,18 +66,19 @@ The PDF is not redistributed here. Use the DOI.
 
 ```bash
 pip install -r requirements.txt
-python scripts/run_benchmark.py
+python scripts/run_benchmark.py          # slow mode, ~3 min, writes results/results.csv
+python scripts/run_benchmark.py --fast   # steady model, ~5 s
 ```
 
-Writes `results/results.csv` and prints the table above. Everything is seeded; the numbers should be stable to the last digit or two.
+Writes `results/results.csv` and prints the table above. Everything is seeded, so the operating points are stable; wall-clock columns vary with the machine and with load.
 
 ## Layout
 
 ```
 src/network.py       steady-state line model, line-pack transient mode, constants
-src/optimize.py      SLSQP directly on the simulator
+src/optimize.py      SLSQP directly on the simulator, pluggable simulator backend
 src/surrogate.py     Latin hypercube sampling, MLP surrogate, naive and adaptive searches
-scripts/run_benchmark.py   runs every method, writes results.csv
+scripts/run_benchmark.py   runs every method in slow (transient) or fast mode, writes results.csv
 ROADMAP.md           the next twelve weeks of work
 ```
 

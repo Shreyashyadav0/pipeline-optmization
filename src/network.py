@@ -29,6 +29,13 @@ MAOP_BAR = 85.0           # maximum allowable operating pressure, any node
 MIN_DELIVERY_BAR = 30.0   # contractual pressure at the delivery point
 RATIO_BOUNDS = (1.0, 1.8)
 
+# Feasibility is judged to this accuracy. The two models agree to about 1.2e-6 bar
+# at a converged operating point, so a hard comparison flips the feasible flag on
+# a microbar of solver disagreement -- and the optimiser comes to rest with the
+# delivery constraint active, exactly where that happens. The tolerance sits an
+# order of magnitude above the agreement, and is negligible against 30 bar.
+PRESSURE_TOL = 1.0e-5     # bar
+
 # ---- line geometry: (length_km, diameter_m), five pipes in series -----------
 PIPES = [
     (80.0, 0.60),
@@ -99,9 +106,9 @@ def simulate(ratios) -> SimulationResult:
 
     if collapsed:
         violations.append("pressure collapse")
-    if delivery < MIN_DELIVERY_BAR:
+    if delivery < MIN_DELIVERY_BAR - PRESSURE_TOL:
         violations.append("delivery pressure below minimum")
-    if max_p > MAOP_BAR:
+    if max_p > MAOP_BAR + PRESSURE_TOL:
         violations.append("MAOP exceeded")
 
     return SimulationResult(
@@ -259,9 +266,9 @@ def simulate_transient(
     )
 
     violations: list[str] = []
-    if delivery < MIN_DELIVERY_BAR:
+    if delivery < MIN_DELIVERY_BAR - PRESSURE_TOL:
         violations.append("delivery pressure below minimum")
-    if max_p > MAOP_BAR:
+    if max_p > MAOP_BAR + PRESSURE_TOL:
         violations.append("MAOP exceeded")
 
     return TransientResult(

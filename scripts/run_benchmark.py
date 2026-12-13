@@ -1,13 +1,22 @@
 """Run every method on the pipeline benchmark and write results/results.csv.
 
-    python scripts/run_benchmark.py
+    python scripts/run_benchmark.py            # slow mode: transient solver (~0.5 s/call)
+    python scripts/run_benchmark.py --fast     # fast mode: steady analytic model
+
+Slow mode runs every method against `simulate_transient()`, so the wall-clock
+column measures real simulation cost instead of call count. Because one slow
+call costs ~0.5 s, the slow-mode budget is 100 calls rather than 200: a
+200-call budget would put one run past six minutes without changing the
+comparison.
 """
 
 from __future__ import annotations
 
+import argparse
 import csv
 import pathlib
 import sys
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -26,7 +35,10 @@ from src.surrogate import (                      # noqa: E402
     optimise_surrogate_adaptive,
 )
 
-BUDGET = 200
+BUDGET_FAST = 200
+BUDGET_SLOW = 100
+ADAPTIVE_N_INIT = 40
+ADAPTIVE_PER_ROUND = 19
 OUT = ROOT / "results" / "results.csv"
 FIELDS = [
     "method",
@@ -71,15 +83,65 @@ def transient_check(ratios) -> dict:
     }
 
 
+def steady_check(ratios) -> dict:
+    """Score the slow-mode optimum on the fast steady model.
+
+    Mirror image of `transient_check`: in slow mode the transient is the
+    simulator, so the cross-check runs the analytic model and reports how far
+    the two disagree at the returned operating point.
+    """
+    steady = simulate(ratios)
+    run = simulate_transient(ratios)
+    deviation = float(
+        np.max(np.abs(np.array(run.pressures) - np.array(steady.pressures)))
+    )
+    return {
+        "method": "Steady cross-check @ slow-mode opt",
+        "power_mw": steady.power_mw,
+        "delivery_bar": steady.delivery_bar,
+        "max_pressure_bar": steady.max_pressure_bar,
+        "feasible": steady.feasible,
+        "simulator_calls": 1,
+        "wall_time_s": 0.0,
+        "ratios": ratios,
+        "detail": (
+            f"analytic model, negligible cost, "
+            f"max |dp| vs transient {deviation:.1e} bar"
+        ),
+    }
+
+
 def main() -> None:
-    direct = optimise_true()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="run every method on the steady analytic model instead of the transient",
+    )
+    args = parser.parse_args()
+    slow = not args.fast
+
+    if slow:
+        sim_fn = simulate_transient
+        budget = BUDGET_SLOW
+        rounds = max(1, (budget - ADAPTIVE_N_INIT) // ADAPTIVE_PER_ROUND)
+    else:
+        sim_fn = simulate
+        budget = BUDGET_FAST
+        rounds = 8
+
+    t_start = time.perf_counter()
+    direct = optimise_true(sim_fn=sim_fn)
     runs = [
         direct,
-        optimise_surrogate(n_samples=BUDGET),
-        optimise_surrogate_adaptive(),
-        optimise_random_search(n_samples=BUDGET),
-        transient_check(direct["ratios"]),
+        optimise_surrogate(n_samples=budget, sim=sim_fn),
+        optimise_surrogate_adaptive(
+            n_init=ADAPTIVE_N_INIT, rounds=rounds, per_round=ADAPTIVE_PER_ROUND, sim=sim_fn
+        ),
+        optimise_random_search(n_samples=budget, sim=sim_fn),
+        steady_check(direct["ratios"]) if slow else transient_check(direct["ratios"]),
     ]
+    total = time.perf_counter() - t_start
 
     OUT.parent.mkdir(parents=True, exist_ok=True)
     with OUT.open("w", newline="") as fh:
@@ -88,7 +150,11 @@ def main() -> None:
         for run in runs:
             writer.writerow({k: run.get(k) for k in FIELDS})
 
-    print(f"wrote {OUT.relative_to(ROOT)}\n")
+    print(f"wrote {OUT.relative_to(ROOT)}")
+    print(
+        f"mode: {'slow (transient, ~0.5 s/call)' if slow else 'fast (steady analytic)'}"
+        f", budget: {budget} calls, total wall clock: {total:.1f} s\n"
+    )
     header = f"{'method':34s} {'power_MW':>9s} {'delivery':>9s} {'peak':>7s} {'ok':>4s} {'calls':>6s} {'time_s':>8s}"
     print(header)
     print("-" * len(header))
@@ -101,6 +167,20 @@ def main() -> None:
     print()
     for run in runs:
         print(f"  {run['method']}: {run['detail']}")
+
+    # The question item 2 asks: does the surrogate win on wall clock, not just
+    # on call count?
+    base = direct["wall_time_s"]
+    if slow:
+        print()
+    for run in (runs[1:3] if slow else []):
+        if run["feasible"] and base > 0:
+            delta = 100.0 * (run["wall_time_s"] - base) / base
+            print(
+                f"  {run['method']}: {run['wall_time_s']:.1f} s vs {base:.1f} s direct "
+                f"({delta:+.0f}% wall clock), power {run['power_mw']:.3f} vs "
+                f"{direct['power_mw']:.3f} MW"
+            )
 
 
 if __name__ == "__main__":

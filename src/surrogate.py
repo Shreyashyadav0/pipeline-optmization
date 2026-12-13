@@ -32,15 +32,15 @@ N_RATIOS = len(STATION_PIPE_INDEX)
 TARGETS = ("delivery_bar", "max_pressure_bar", "power_mw")
 
 
-def _evaluate(ratios) -> list[float]:
-    r = simulate(ratios)
+def _evaluate(ratios, sim=simulate) -> list[float]:
+    r = sim(ratios)
     return [r.delivery_bar, r.max_pressure_bar, r.power_mw]
 
 
-def build_dataset(n_samples: int, seed: int = 0):
+def build_dataset(n_samples: int, seed: int = 0, sim=simulate):
     sampler = qmc.LatinHypercube(d=N_RATIOS, seed=seed)
     X = qmc.scale(sampler.random(n_samples), *RATIO_BOUNDS)
-    y = np.array([_evaluate(row) for row in X])
+    y = np.array([_evaluate(row, sim) for row in X])
     return X, y
 
 
@@ -64,9 +64,9 @@ def fit_surrogate(X, y, seed: int = 0):
     return model
 
 
-def optimise_surrogate(n_samples: int = 200, seed: int = 0):
+def optimise_surrogate(n_samples: int = 200, seed: int = 0, sim=simulate):
     t0 = time.perf_counter()
-    X, y = build_dataset(n_samples, seed=seed)
+    X, y = build_dataset(n_samples, seed=seed, sim=sim)
     t_data = time.perf_counter() - t0
 
     X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=seed)
@@ -102,7 +102,7 @@ def optimise_surrogate(n_samples: int = 200, seed: int = 0):
     )
     t_opt = time.perf_counter() - t1
 
-    true = simulate(result.x)
+    true = sim(result.x)
     return {
         "method": f"Surrogate + SLSQP (n={n_samples})",
         "ratios": result.x,
@@ -117,7 +117,7 @@ def optimise_surrogate(n_samples: int = 200, seed: int = 0):
     }
 
 
-def optimise_random_search(n_samples: int = 200, seed: int = 0):
+def optimise_random_search(n_samples: int = 200, seed: int = 0, sim=simulate):
     """Same simulator budget, no model. The honest control."""
     t0 = time.perf_counter()
     rng = np.random.default_rng(seed)
@@ -125,7 +125,7 @@ def optimise_random_search(n_samples: int = 200, seed: int = 0):
 
     best = None
     for row in X:
-        res = simulate(row)
+        res = sim(row)
         if not res.feasible:
             continue
         if best is None or res.power_mw < best[1].power_mw:
@@ -160,7 +160,7 @@ def optimise_random_search(n_samples: int = 200, seed: int = 0):
 
 
 def optimise_surrogate_adaptive(n_init: int = 40, rounds: int = 8, per_round: int = 19,
-                                margin: float = 6.0, seed: int = 0):
+                                margin: float = 6.0, seed: int = 0, sim=simulate):
     """Surrogate with a safety margin and local resampling.
 
     The naive surrogate above optimises its own error: it happily returns a
@@ -171,7 +171,7 @@ def optimise_surrogate_adaptive(n_init: int = 40, rounds: int = 8, per_round: in
     where the optimiser keeps going.
     """
     t0 = time.perf_counter()
-    X, y = build_dataset(n_init, seed=seed)
+    X, y = build_dataset(n_init, seed=seed, sim=sim)
     calls = n_init
     best = None
     best_x = None
@@ -195,7 +195,7 @@ def optimise_surrogate_adaptive(n_init: int = 40, rounds: int = 8, per_round: in
             options={"maxiter": 200, "ftol": 1e-9},
         )
 
-        true = simulate(res.x)
+        true = sim(res.x)
         calls += 1
         if true.feasible and (best is None or true.power_mw < best.power_mw):
             best, best_x = true, res.x.copy()
@@ -205,7 +205,7 @@ def optimise_surrogate_adaptive(n_init: int = 40, rounds: int = 8, per_round: in
         rng = np.random.default_rng(seed + 100 + k)
         scale = 0.08 * (RATIO_BOUNDS[1] - RATIO_BOUNDS[0]) * (0.75 ** k)
         new_X = np.clip(res.x + rng.normal(0.0, scale, size=(per_round, N_RATIOS)), *RATIO_BOUNDS)
-        new_y = np.array([_evaluate(row) for row in new_X])
+        new_y = np.array([_evaluate(row, sim) for row in new_X])
         calls += per_round
         X = np.vstack([X, new_X])
         y = np.vstack([y, new_y])

@@ -23,14 +23,19 @@ from .network import (
 
 
 class SimulatorCounter:
-    """Counts simulator calls so the surrogate can be compared on budget."""
+    """Counts simulator calls so the surrogate can be compared on budget.
 
-    def __init__(self) -> None:
+    `sim_fn` selects the backend: the steady model (default) or the transient
+    line-pack solver, so the same optimiser can be run in slow mode.
+    """
+
+    def __init__(self, sim_fn=simulate) -> None:
         self.calls = 0
+        self.sim_fn = sim_fn
 
     def __call__(self, ratios):
         self.calls += 1
-        return simulate(ratios)
+        return self.sim_fn(ratios)
 
 
 def _objective(ratios, sim):
@@ -45,9 +50,9 @@ def _maop_constraint(ratios, sim):
     return MAOP_BAR - sim(ratios).max_pressure_bar
 
 
-def optimise_true(sim=None, x0=None, seed: int = 0):
+def optimise_true(sim=None, x0=None, seed: int = 0, sim_fn=simulate):
     """Constrained optimum on the real simulator."""
-    sim = sim or SimulatorCounter()
+    sim = sim or SimulatorCounter(sim_fn)
     rng = np.random.default_rng(seed)
     x0 = np.array(x0 if x0 is not None else rng.uniform(*RATIO_BOUNDS, len(STATION_PIPE_INDEX)))
 
