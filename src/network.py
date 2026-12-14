@@ -23,6 +23,25 @@ GAMMA = 1.30              # specific heat ratio
 HEAD_EXP = (GAMMA - 1.0) / GAMMA   # 0.2308
 POWER_COEF = 3.0          # MW per MMSCMD per unit of (r^HEAD_EXP - 1)
 
+# ---- fuel gas: the third objective ------------------------------------------
+#
+# Each station is driven by a gas turbine that burns gas off the line, so the
+# power figure and the fuel figure are not the same objective: fuel is power
+# divided by the driver's thermal efficiency, and that efficiency is not
+# constant. A turbine at its design pressure ratio runs at DRIVER_ETA_DESIGN;
+# pushed past DRIVER_ETA_KNEE it runs off-design (higher firing temperature,
+# worse specific fuel consumption) and the efficiency falls quadratically.
+# That is what makes the trade-off real -- concentrating the whole boost on the
+# first station is cheapest in megawatts, because compression early is worth
+# more in the P^2 relation, but it drives that one turbine off-design and burns
+# more fuel doing it.
+LHV_MJ_PER_KG = 48.0          # lower heating value of the fuel gas
+GAS_DENSITY_KG_PER_M3 = 0.75  # fuel gas at standard conditions
+SECONDS_PER_DAY = 86400.0
+DRIVER_ETA_DESIGN = 0.36      # thermal efficiency at the design ratio
+DRIVER_ETA_KNEE = 1.35        # ratios above this run the turbine off-design
+DRIVER_ETA_FALLOFF = 0.30     # efficiency lost per (ratio - knee)^2
+
 # ---- operating envelope -----------------------------------------------------
 SUPPLY_BAR = 50.0         # pressure available upstream of the first station
 MAOP_BAR = 85.0           # maximum allowable operating pressure, any node
@@ -59,6 +78,36 @@ def pipe_resistance(length_km: float, diameter_m: float) -> float:
 RESISTANCE = np.array([pipe_resistance(L, D) for L, D in PIPES])
 
 
+def station_power_mw(ratios) -> np.ndarray:
+    """Compression power of each station, MW."""
+    r = np.asarray(ratios, dtype=float).ravel()
+    return POWER_COEF * Q_MMSCMD * (r ** HEAD_EXP - 1.0)
+
+
+def driver_efficiency(ratios) -> np.ndarray:
+    """Gas-turbine thermal efficiency at each station's pressure ratio."""
+    r = np.asarray(ratios, dtype=float).ravel()
+    off_design = np.maximum(r - DRIVER_ETA_KNEE, 0.0)
+    return DRIVER_ETA_DESIGN - DRIVER_ETA_FALLOFF * off_design ** 2
+
+
+def station_fuel_mmscmd(ratios) -> np.ndarray:
+    """Fuel gas burnt by each station's driver, MMSCMD.
+
+    power[MW] = mdot[kg/s] * LHV[MJ/kg] * eta, so the fuel flow follows from
+    the power the station delivers and the efficiency it delivers it at.
+    """
+    power = station_power_mw(ratios)
+    eta = driver_efficiency(ratios)
+    mdot = power * 1.0e6 / (LHV_MJ_PER_KG * 1.0e6 * eta)   # kg/s
+    return mdot * SECONDS_PER_DAY / GAS_DENSITY_KG_PER_M3 / 1.0e6
+
+
+def fuel_gas_mmscmd(ratios) -> float:
+    """Total fuel gas consumed by the three drivers, MMSCMD."""
+    return float(station_fuel_mmscmd(ratios).sum())
+
+
 @dataclass
 class SimulationResult:
     power_mw: float
@@ -66,6 +115,7 @@ class SimulationResult:
     pressures: list[float]
     max_pressure_bar: float
     feasible: bool
+    fuel_mmscmd: float = 0.0
     violations: list[str] = field(default_factory=list)
 
 
@@ -117,6 +167,7 @@ def simulate(ratios) -> SimulationResult:
         pressures=pressures,
         max_pressure_bar=max_p,
         feasible=not violations,
+        fuel_mmscmd=fuel_gas_mmscmd(ratios),
         violations=violations,
     )
 
@@ -162,6 +213,7 @@ class TransientResult:
     sim_time_days: float
     converged: bool
     wall_time_s: float
+    fuel_mmscmd: float = 0.0
     violations: list[str] = field(default_factory=list)
 
 
@@ -281,5 +333,6 @@ def simulate_transient(
         sim_time_days=steps * dt_days,
         converged=converged,
         wall_time_s=wall,
+        fuel_mmscmd=fuel_gas_mmscmd(ratios),
         violations=violations,
     )

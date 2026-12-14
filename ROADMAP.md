@@ -8,7 +8,7 @@ benchmark already exposes or adds a piece the dissertation will need.
 
 - [x] 1. Add a transient (line-pack) mode so one simulation takes ~0.5 s instead of microseconds. This is the experiment the current README admits is missing.
 - [x] 2. Re-run the benchmark in slow mode. Report whether the adaptive surrogate now wins on total wall-clock time, not just call count.
-- [ ] 3. Add a third objective — total fuel gas consumed — and report the power/fuel trade-off curve.
+- [x] 3. Add a third objective — total fuel gas consumed — and report the power/fuel trade-off curve.
 
 ## Weeks 4-6: stronger surrogates
 

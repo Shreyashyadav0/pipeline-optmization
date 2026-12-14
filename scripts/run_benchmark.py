@@ -24,11 +24,17 @@ sys.path.insert(0, str(ROOT))
 import numpy as np                              # noqa: E402
 
 from src.network import (                       # noqa: E402
+    Q_MMSCMD,
     TRANSIENT_DT_DAYS as TRANSIENT_DT,
+    fuel_gas_mmscmd,
     simulate,
     simulate_transient,
 )
-from src.optimize import optimise_true          # noqa: E402
+from src.optimize import (                      # noqa: E402
+    TRADEOFF_WEIGHTS,
+    fuel_tradeoff_curve,
+    optimise_true,
+)
 from src.surrogate import (                      # noqa: E402
     optimise_random_search,
     optimise_surrogate,
@@ -40,9 +46,11 @@ BUDGET_SLOW = 100
 ADAPTIVE_N_INIT = 40
 ADAPTIVE_PER_ROUND = 19
 OUT = ROOT / "results" / "results.csv"
+TRADEOFF_OUT = ROOT / "results" / "fuel_tradeoff.csv"
 FIELDS = [
     "method",
     "power_mw",
+    "fuel_mmscmd",
     "delivery_bar",
     "max_pressure_bar",
     "feasible",
@@ -111,6 +119,32 @@ def steady_check(ratios) -> dict:
     }
 
 
+def fuel_optimum_row(point: dict, sim_fn, backend: str) -> dict:
+    """Score the fuel-optimal end of the trade-off curve on the run's simulator.
+
+    The curve itself is swept on the steady model -- it is an analysis of the
+    objective space, and a transient sweep would cost a minute of wall clock
+    for numbers the steady model already reproduces to machine precision. The
+    single point that lands in results.csv is scored on the real backend, so
+    the reported fuel figure is not a surrogate's opinion of itself.
+    """
+    scored = sim_fn(point["ratios"])
+    return {
+        "method": "Fuel-optimal (w=1.0) from trade-off",
+        "power_mw": scored.power_mw,
+        "delivery_bar": scored.delivery_bar,
+        "max_pressure_bar": scored.max_pressure_bar,
+        "feasible": scored.feasible,
+        "simulator_calls": 1,
+        "wall_time_s": getattr(scored, "wall_time_s", 0.0) or 0.0,
+        "ratios": point["ratios"],
+        "detail": (
+            f"weighted-sum fuel optimum from the sweep, scored once on {backend}; "
+            f"fuel {scored.fuel_mmscmd:.6f} MMSCMD"
+        ),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -141,6 +175,19 @@ def main() -> None:
         optimise_random_search(n_samples=budget, sim=sim_fn),
         steady_check(direct["ratios"]) if slow else transient_check(direct["ratios"]),
     ]
+    # Item 3: the third objective. Sweep the power/fuel weight, then score the
+    # fuel-optimal end on this run's simulator so it sits in results.csv
+    # alongside every other method.
+    curve = fuel_tradeoff_curve(TRADEOFF_WEIGHTS)
+    backend = "transient" if slow else "steady"
+    runs.append(fuel_optimum_row(curve[-1], sim_fn, backend))
+
+    # Fuel is a closed-form function of the ratios, so every row gets it for
+    # free -- no extra simulator call, and no surrogate in the way.
+    for run in runs:
+        if run.get("ratios") is not None:
+            run["fuel_mmscmd"] = fuel_gas_mmscmd(run["ratios"])
+
     total = time.perf_counter() - t_start
 
     OUT.parent.mkdir(parents=True, exist_ok=True)
@@ -150,19 +197,68 @@ def main() -> None:
         for run in runs:
             writer.writerow({k: run.get(k) for k in FIELDS})
 
-    print(f"wrote {OUT.relative_to(ROOT)}")
+    with TRADEOFF_OUT.open("w", newline="") as fh:
+        writer = csv.DictWriter(
+            fh,
+            fieldnames=[
+                "weight",
+                "power_mw",
+                "fuel_mmscmd",
+                "fuel_pct_of_throughput",
+                "delivery_bar",
+                "max_pressure_bar",
+                "feasible",
+                "ratios",
+                "detail",
+            ],
+        )
+        writer.writeheader()
+        for point in curve:
+            writer.writerow(
+                {
+                    "weight": f"{point['weight']:.2f}",
+                    "power_mw": point["power_mw"],
+                    "fuel_mmscmd": point["fuel_mmscmd"],
+                    "fuel_pct_of_throughput": 100.0 * point["fuel_mmscmd"] / Q_MMSCMD,
+                    "delivery_bar": point["delivery_bar"],
+                    "max_pressure_bar": point["max_pressure_bar"],
+                    "feasible": point["feasible"],
+                    "ratios": np.array2string(np.asarray(point["ratios"]), precision=5),
+                    "detail": point["detail"],
+                }
+            )
+
+    print(f"wrote {OUT.relative_to(ROOT)} and {TRADEOFF_OUT.relative_to(ROOT)}")
     print(
         f"mode: {'slow (transient, ~0.5 s/call)' if slow else 'fast (steady analytic)'}"
         f", budget: {budget} calls, total wall clock: {total:.1f} s\n"
     )
-    header = f"{'method':34s} {'power_MW':>9s} {'delivery':>9s} {'peak':>7s} {'ok':>4s} {'calls':>6s} {'time_s':>8s}"
+    header = (
+        f"{'method':38s} {'power_MW':>9s} {'fuel_MMSCMD':>12s} {'delivery':>9s} "
+        f"{'peak':>7s} {'ok':>4s} {'calls':>6s} {'time_s':>8s}"
+    )
     print(header)
     print("-" * len(header))
     for run in runs:
+        fuel = run.get("fuel_mmscmd")
+        fuel_text = f"{fuel:12.6f}" if fuel is not None else f"{'-':>12s}"
         print(
-            f"{run['method']:34s} {run['power_mw']:9.4f} {run['delivery_bar']:9.2f} "
+            f"{run['method']:38s} {run['power_mw']:9.4f} {fuel_text} {run['delivery_bar']:9.2f} "
             f"{run['max_pressure_bar']:7.2f} {str(run['feasible']):>4s} "
             f"{str(run['simulator_calls']):>6s} {run['wall_time_s']:8.3f}"
+        )
+
+    # Item 3: the power/fuel curve.
+    print()
+    print("power/fuel trade-off (weighted sum, steady model):")
+    thead = f"{'weight':>6s} {'power_MW':>9s} {'fuel_MMSCMD':>12s} {'fuel_%':>7s} {'ratios':>24s}"
+    print(thead)
+    print("-" * len(thead))
+    for point in curve:
+        print(
+            f"{point['weight']:6.2f} {point['power_mw']:9.4f} {point['fuel_mmscmd']:12.6f} "
+            f"{100.0 * point['fuel_mmscmd'] / Q_MMSCMD:7.3f} "
+            f"{np.array2string(np.asarray(point['ratios']), precision=3):>24s}"
         )
     print()
     for run in runs:
