@@ -36,6 +36,7 @@ from src.optimize import (                      # noqa: E402
     optimise_true,
 )
 from src.surrogate import (                      # noqa: E402
+    delivery_interval_report,
     optimise_random_search,
     optimise_surrogate,
     optimise_surrogate_adaptive,
@@ -263,6 +264,14 @@ def main() -> None:
     print()
     for run in runs:
         print(f"  {run['method']}: {run['detail']}")
+
+    # Item 4: the GP's predictive interval on delivery pressure.
+    for run in runs:
+        line = delivery_interval_report(run)
+        if line:
+            print()
+            print(f"delivery-pressure predictive interval ({run['method']}):")
+            print(f"  {line}")
 
     # The question item 2 asks: does the surrogate win on wall clock, not just
     # on call count?

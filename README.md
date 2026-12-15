@@ -14,32 +14,32 @@ This repo is a **scaffold and a benchmark**, not a study of any real pipeline. S
 
 | Method | Power (MW) | Fuel gas (MMSCMD) | Delivery (bar) | Peak (bar) | Feasible | Simulator calls | Wall clock (s) |
 |---|---:|---:|---:|---:|:---:|---:|---:|
-| SLSQP directly on simulator | **1.851** | 0.01338 | 30.00 | 77.8 | yes | 137 | 66.0 |
-| Naive surrogate + SLSQP (n=100) | 1.567 | 0.01077 | 1.00 | 71.6 | **no** | 100 | 36.3 |
-| Adaptive surrogate + SLSQP (n=100) | 1.956 | 0.01453 | 35.75 | 80.2 | yes | 100 | 42.4 |
-| Random search, same budget (n=100) | 2.300 | 0.01555 | 36.40 | 70.0 | yes | 100 | 40.5 |
+| SLSQP directly on simulator | **1.851** | 0.01338 | 30.00 | 77.8 | yes | 137 | 65.9 |
+| Naive GP surrogate + SLSQP (n=100) | 1.885 | 0.01266 | 1.00 | 53.7 | **no** | 100 | 36.7 |
+| Adaptive GP surrogate + SLSQP (n=100) | 1.856 | 0.01343 | 30.26 | 77.9 | yes | 100 | 37.1 |
+| Random search, same budget (n=100) | 2.300 | 0.01555 | 36.40 | 70.0 | yes | 100 | 40.7 |
 | Fuel-optimal end of the trade-off curve (w=1.0) | 1.874 | 0.01337 | 30.00 | 76.7 | yes | 1 | 0.48 |
 | Transient line-pack at the SLSQP optimum (check) | 1.851 | 0.01338 | 30.00 | 77.8 | yes | 1 | 0.48 |
 
-Surrogate fit on held-out data at n=100: R² = 0.982 for power, 0.900 for delivery pressure, 0.748 for peak pressure.
+Surrogate fit on held-out data at n=100: R² = 0.998 for power, 0.991 for delivery pressure, 0.993 for peak pressure. The GP's nominal 90% interval on delivery pressure covers 80% of the held-out points at a mean half-width of 5.15 bar.
 
 Fast mode is still there for method development: `python scripts/run_benchmark.py --fast` runs the same methods on the analytic steady model with the 200-call budget.
 
 | Method | Power (MW) | Fuel gas (MMSCMD) | Delivery (bar) | Peak (bar) | Feasible | Simulator calls | Wall clock (s) |
 |---|---:|---:|---:|---:|:---:|---:|---:|
-| SLSQP directly on simulator | **1.851** | 0.01338 | 30.00 | 77.8 | yes | 93 | 0.003 |
-| Naive surrogate + SLSQP (n=200) | 1.587 | 0.01093 | 4.69 | 71.9 | **no** | 200 | 0.024 |
-| Adaptive surrogate + SLSQP (n=200) | 1.865 | 0.01353 | 30.83 | 78.1 | yes | 200 | 2.82 |
-| Random search, same budget (n=200) | 2.300 | 0.01555 | 36.40 | 70.0 | yes | 200 | 0.001 |
+| SLSQP directly on simulator | **1.851** | 0.01338 | 30.00 | 77.8 | yes | 93 | 0.004 |
+| Naive GP surrogate + SLSQP (n=200) | 1.826 | 0.01313 | 28.52 | 77.3 | **no** | 200 | 0.098 |
+| Adaptive GP surrogate + SLSQP (n=200) | 1.851 | 0.01338 | 30.00 | 77.8 | yes | 200 | 2.45 |
+| Random search, same budget (n=200) | 2.300 | 0.01555 | 36.40 | 70.0 | yes | 200 | 0.003 |
 | Fuel-optimal end of the trade-off curve (w=1.0) | 1.874 | 0.01337 | 30.00 | 76.7 | yes | 1 | 0.00 |
 
-Fast-mode R²: 0.979 power, 0.850 delivery, 0.694 peak.
+Fast-mode R²: 1.000 power, 0.986 delivery, 0.991 peak; the 90% delivery interval covers 75% of the held-out points at a mean half-width of 4.55 bar.
 
 ### Three things worth reading off the tables
 
-**1. The naive surrogate still cheats, and worse in slow mode.** It reports 1.567 MW — better than the true optimum — because it optimises its own error. It asks for a point the model believes delivers 30 bar, and the real line collapses to 1.00 bar. Peak-pressure prediction is the weak spot, and the optimiser walks straight into it. This is the standard failure mode of surrogate-based optimisation and it is why the final answer must always be scored on the simulator.
+**1. The naive surrogate still cheats, GP or no GP.** It reports 1.885 MW — better than the true optimum — because it optimises its own error. It asks for a point the model believes delivers 30 bar, and the real line collapses to 1.00 bar with the peak down at 53.7 bar, so the point is not merely infeasible, it is off the end of the line. This is the standard failure mode of surrogate-based optimisation and it is why the final answer must always be scored on the simulator.
 
-**2. In slow mode the adaptive surrogate does win on wall clock — and only on wall clock.** 42.4 s against 66.0 s for direct SLSQP, a 36% saving, because it spends a fixed 100 calls while SLSQP needs 137. The price is real: 1.956 MW against 1.851, 5.7% more compression power, and it stops 5.7 bar above the delivery minimum instead of on it. At a 100-call budget the surrogate buys time, not quality. The fair statement is that the surrogate's advantage is bounded by how many calls the direct method needs, and here that is 1.4x, not the several-fold margin a surrogate needs to earn back its sampling and training cost.
+**2. In slow mode the adaptive surrogate now wins on both axes, narrowly.** 37.1 s against 65.9 s for direct SLSQP, a 44% saving, because it spends a fixed 100 calls while SLSQP needs 137 — and it pays almost nothing for the speed: 1.856 MW against 1.851, 0.24% more compression power, 30.26 bar at the delivery point against a 30 bar minimum. The confidence-bound constraint is what closed the gap; the earlier hand-tuned 6-bar margin cost 5.7% of power for the same call budget. The advantage is still bounded by how many calls the direct method needs — 1.4x here, not the several-fold margin a surrogate needs to earn back its sampling and training cost.
 
 **3. Direct SLSQP costs 47% more calls in slow mode than in fast mode (137 against 93).** The transient stops on a relative change of 1e-9 per 20 steps, so its pressures carry about a microbar of noise and the constraint boundary is slightly fuzzy; SLSQP spends iterations re-confirming a direction. Feasibility is therefore judged to 1e-5 bar in both models (`PRESSURE_TOL`), because the two solvers disagree by 1.2e-6 bar at a converged point and without a tolerance the flag flips on that disagreement: the slow-mode optimum reads 29.999999999 bar on the transient and 29.999998844 on the steady model, one pass and one fail for the same operating point. The returned optimum is unchanged to four decimal places.
 
@@ -63,10 +63,41 @@ other. A turbine map with a real part-load penalty, or electric drives mixed wit
 drives, is what would open the front out; neither is in this model.
 
 The fuel column still earns its place, because it prices each method's suboptimality in gas
-as well as in megawatts. The adaptive surrogate burns 8.6% more fuel than direct SLSQP
-(0.01453 against 0.01338 MMSCMD) for its 5.7% power penalty, random search burns 16% more,
-and the naive surrogate's apparently excellent 0.01077 MMSCMD is the same cheat as its
-1.567 MW: it is the point where the line collapses to 1 bar.
+as well as in megawatts. The adaptive surrogate burns 0.3% more fuel than direct SLSQP
+(0.01343 against 0.01338 MMSCMD) for its 0.24% power penalty, random search burns 16% more,
+and the naive surrogate's apparently excellent 0.01266 MMSCMD is the same cheat as its
+1.885 MW: it is the point where the line collapses to 1 bar.
+
+### Item 4: a Gaussian process, and what its intervals actually say
+
+The MLP is gone. `src/surrogate.py` now fits a Gaussian process — constant x RBF
+plus a white-noise kernel, standardised inputs and targets — so every prediction
+carries a standard deviation. Held-out fit improves on every target: in slow mode
+R² = 0.998 power, 0.991 delivery, 0.993 peak, against 0.982 / 0.900 / 0.748 for the
+MLP. Peak pressure, the target the MLP was worst at exactly where feasibility is
+decided, goes from 0.75 to 0.99.
+
+The intervals are the point of the item, and they are not flattering. At a nominal
+90%, the delivery-pressure interval covers 80% of the held-out fold in slow mode
+(75% in fast mode) at a mean half-width of 5.15 bar. It is honest about its width
+and slightly too narrow in its coverage — the usual result when the same 80 points
+both fit the kernel hyperparameters and then judge them, and no correction is
+applied here.
+
+At the operating point the naive surrogate actually returns, the GP predicts
+delivery 10.99 +/- 6.21 bar and the simulator delivers 1.00 bar. The interval is
+wrong by four half-widths, in the one place that matters: the corner the optimiser
+walks into is outside the training distribution, and a GP's interval there is
+computed from a kernel that has never seen the region. A high R² on random samples
+says nothing about that corner. The final answer still has to be scored on the
+simulator.
+
+Where the interval does earn its place is the adaptive search, which now constrains
+on `mu - 1.645 sigma >= 30` for delivery and `mu + 1.645 sigma <= 85` for peak
+instead of a hand-tuned margin. An unexplored corner becomes infeasible by
+construction, and the slow-mode result moves from 1.956 MW to 1.856 MW at the same
+100 calls. The margin was never a number anyone could defend; the standard
+deviation is at least the model's own.
 
 ### The honest caveat
 
@@ -97,14 +128,16 @@ python scripts/run_benchmark.py          # slow mode, ~3 min, writes results/res
 python scripts/run_benchmark.py --fast   # steady model, ~5 s
 ```
 
-Writes `results/results.csv`, `results/fuel_tradeoff.csv` and prints the tables above. Everything is seeded, so the operating points are stable; wall-clock columns vary with the machine and with load.
+Writes `results/results.csv`, `results/fuel_tradeoff.csv` and prints the tables above,
+including the GP's delivery-pressure predictive interval. Everything is seeded, so the operating points are stable; wall-clock columns vary with the machine and with load.
 
 ## Layout
 
 ```
 src/network.py       steady-state line model, line-pack transient mode, fuel-gas model, constants
 src/optimize.py      SLSQP directly on the simulator, power/fuel weighted-sum sweep
-src/surrogate.py     Latin hypercube sampling, MLP surrogate, naive and adaptive searches
+src/surrogate.py     Latin hypercube sampling, Gaussian-process surrogate with predictive
+                     intervals, naive and adaptive (confidence-bound) searches
 scripts/run_benchmark.py   runs every method in slow (transient) or fast mode, writes
                      results/results.csv and results/fuel_tradeoff.csv
 ROADMAP.md           the next twelve weeks of work
