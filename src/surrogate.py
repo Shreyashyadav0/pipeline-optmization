@@ -19,6 +19,7 @@ import numpy as np
 from scipy.optimize import minimize
 from scipy.stats import qmc
 from scipy.stats import norm
+from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import ConstantKernel, RBF, WhiteKernel
 from sklearn.metrics import r2_score
@@ -100,6 +101,69 @@ def interval_half_width(std, level: float = PI_LEVEL):
     return norm.ppf(0.5 + 0.5 * level) * std
 
 
+class GBTSurrogate:
+    """Gradient-boosted regression trees -- one ensemble per target.
+
+    Item 5 of the roadmap: the second surrogate. Trees split the ratio space
+    into boxes and fit a constant in each, so they capture the sharp
+    nonlinearity in the pressure relations that the GP's smooth RBF kernel has
+    to average over. What they do not give is a predictive standard deviation,
+    so there is no interval to put on delivery pressure and no confidence-bound
+    margin to optimise against -- `predict(..., return_std=True)` refuses rather
+    than returning a fake zero. That absence is part of the comparison.
+    """
+
+    def __init__(self, seed: int = 0, n_estimators: int = 400,
+                 learning_rate: float = 0.05, max_depth: int = 3,
+                 subsample: float = 0.9):
+        self.seed = seed
+        self.n_estimators = n_estimators
+        self.learning_rate = learning_rate
+        self.max_depth = max_depth
+        self.subsample = subsample
+        self.models: list[GradientBoostingRegressor] = []
+
+    def fit(self, X, y):
+        X = np.asarray(X, dtype=float)
+        y = np.asarray(y, dtype=float)
+        self.models = [
+            GradientBoostingRegressor(
+                n_estimators=self.n_estimators,
+                learning_rate=self.learning_rate,
+                max_depth=self.max_depth,
+                subsample=self.subsample,
+                random_state=self.seed,
+            ).fit(X, y[:, i])
+            for i in range(y.shape[1])
+        ]
+        return self
+
+    def predict(self, X, return_std: bool = False):
+        X = np.atleast_2d(np.asarray(X, dtype=float))
+        mean = np.column_stack([m.predict(X) for m in self.models])
+        if not return_std:
+            return mean
+        raise NotImplementedError(
+            "a tree ensemble has no closed-form predictive variance; "
+            "use the GP when an interval is needed"
+        )
+
+
+def fit_gbt(X, y, seed: int = 0):
+    return GBTSurrogate(seed=seed).fit(X, y)
+
+
+def heldout_metrics(mu_te, y_te) -> dict:
+    """Per-target held-out R2 and MAE -- the numbers item 5 compares on."""
+    return {
+        name: {
+            "r2": float(r2_score(y_te[:, i], mu_te[:, i])),
+            "mae": float(np.mean(np.abs(y_te[:, i] - mu_te[:, i]))),
+        }
+        for i, name in enumerate(TARGETS)
+    }
+
+
 def optimise_surrogate(n_samples: int = 200, seed: int = 0, sim=simulate):
     t0 = time.perf_counter()
     X, y = build_dataset(n_samples, seed=seed, sim=sim)
@@ -108,7 +172,8 @@ def optimise_surrogate(n_samples: int = 200, seed: int = 0, sim=simulate):
     X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=seed)
     model = fit_surrogate(X_tr, y_tr, seed=seed)
     mu_te, sd_te = model.predict(X_te, return_std=True)
-    r2 = {name: float(r2_score(y_te[:, i], mu_te[:, i])) for i, name in enumerate(TARGETS)}
+    heldout = heldout_metrics(mu_te, y_te)
+    r2 = {name: heldout[name]["r2"] for name in TARGETS}
 
     # Item 4: predictive intervals on delivery pressure, the target whose R2
     # was worst under the MLP. Coverage is measured on the held-out fold; the
@@ -180,7 +245,106 @@ def optimise_surrogate(n_samples: int = 200, seed: int = 0, sim=simulate):
             f"simulator {true.delivery_bar:.2f} bar"
         ),
         "surrogate_r2": r2,
+        "heldout": heldout,
+        "surrogate_kind": "GP",
         "delivery_pi": pi,
+    }
+
+
+def gbt_propose(model, seed: int = 0, n_candidates: int = 20000,
+                penalty: float = 10.0):
+    """Pick a point for the tree surrogate without asking for a gradient.
+
+    A boosted ensemble is piecewise constant, so the finite-difference gradient
+    SLSQP relies on is zero almost everywhere: a gradient search either stalls
+    where it starts or drifts to a point the model never meant to recommend.
+    Instead: draw a dense candidate cloud, keep the cheapest feasible
+    prediction, then polish with Nelder-Mead on a penalised objective. No extra
+    simulator calls -- every evaluation is on the surrogate.
+    """
+    rng = np.random.default_rng(seed)
+    C = rng.uniform(*RATIO_BOUNDS, size=(n_candidates, N_RATIOS))
+    P = model.predict(C)
+    feasible = (P[:, 0] >= MIN_DELIVERY_BAR) & (P[:, 1] <= MAOP_BAR)
+    if feasible.any():
+        idx = np.flatnonzero(feasible)
+        x0 = C[idx[int(np.argmin(P[idx, 2]))]]
+    else:
+        violation = np.maximum(MIN_DELIVERY_BAR - P[:, 0], 0.0) + np.maximum(
+            P[:, 1] - MAOP_BAR, 0.0
+        )
+        x0 = C[int(np.argmin(violation))]
+
+    def objective(ratios):
+        p = model.predict(ratios.reshape(1, -1))[0]
+        violation = max(MIN_DELIVERY_BAR - p[0], 0.0) + max(p[1] - MAOP_BAR, 0.0)
+        return float(p[2] + penalty * violation)
+
+    start = objective(x0)
+    res = minimize(
+        objective,
+        x0,
+        method="Nelder-Mead",
+        options={"maxiter": 400, "xatol": 1e-3, "fatol": 1e-6},
+    )
+    x = np.clip(res.x, *RATIO_BOUNDS)
+    if objective(x) > start:
+        x = np.asarray(x0, dtype=float)
+    return x
+
+
+def optimise_surrogate_gbt(n_samples: int = 200, seed: int = 0, sim=simulate):
+    """Item 5: the same pipeline on gradient-boosted trees instead of the GP.
+
+    Same Latin-hypercube sample, same seed, same 80/20 split as
+    `optimise_surrogate`, so the held-out error of the two models is measured
+    on identical data and the comparison is like for like. The proposal stage
+    differs by necessity: the trees carry no predictive variance to build a
+    confidence-bound margin from, and no gradient for SLSQP to follow, so the
+    point is chosen by dense sampling plus a derivative-free polish.
+    """
+    t0 = time.perf_counter()
+    X, y = build_dataset(n_samples, seed=seed, sim=sim)
+    t_data = time.perf_counter() - t0
+
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=seed)
+    model = fit_gbt(X_tr, y_tr, seed=seed)
+    t_fit = time.perf_counter() - t0 - t_data
+    heldout = heldout_metrics(model.predict(X_te), y_te)
+    r2 = {name: heldout[name]["r2"] for name in TARGETS}
+
+    t1 = time.perf_counter()
+    x_opt = gbt_propose(model, seed=seed)
+    t_opt = time.perf_counter() - t1
+
+    true = sim(x_opt)
+    mu_x = model.predict(x_opt)[0]
+    # How far the ensemble's prediction sits from the simulator at the point it
+    # chose -- the same reading the GP's interval is judged against, but with no
+    # interval around it.
+    gap = float(abs(mu_x[0] - true.delivery_bar))
+
+    return {
+        "method": f"GBT surrogate (n={n_samples})",
+        "ratios": x_opt,
+        "power_mw": true.power_mw,
+        "delivery_bar": true.delivery_bar,
+        "max_pressure_bar": true.max_pressure_bar,
+        "feasible": bool(true.feasible),
+        "simulator_calls": n_samples,
+        "wall_time_s": t_data + t_fit + t_opt,
+        "detail": (
+            f"GBT R2: " + ", ".join(f"{k}={v:.3f}" for k, v in r2.items())
+            + f"; held-out MAE: "
+            + ", ".join(f"{k}={v['mae']:.3g}" for k, v in heldout.items())
+            + f"; no predictive interval (tree ensemble), derivative-free proposal "
+            f"(candidate cloud + Nelder-Mead, {t_opt:.2f} s); predicted delivery at opt "
+            f"{mu_x[0]:.2f} bar vs simulator {true.delivery_bar:.2f} bar "
+            f"(gap {gap:.2f} bar); fit {t_fit:.2f} s"
+        ),
+        "surrogate_r2": r2,
+        "heldout": heldout,
+        "surrogate_kind": "GBT",
     }
 
 

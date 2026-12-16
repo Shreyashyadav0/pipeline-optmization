@@ -40,6 +40,7 @@ from src.surrogate import (                      # noqa: E402
     optimise_random_search,
     optimise_surrogate,
     optimise_surrogate_adaptive,
+    optimise_surrogate_gbt,
 )
 
 BUDGET_FAST = 200
@@ -170,6 +171,9 @@ def main() -> None:
     runs = [
         direct,
         optimise_surrogate(n_samples=budget, sim=sim_fn),
+        # Item 5: the second surrogate, on the same sample and split as the GP
+        # above, so the two held-out errors are directly comparable.
+        optimise_surrogate_gbt(n_samples=budget, sim=sim_fn),
         optimise_surrogate_adaptive(
             n_init=ADAPTIVE_N_INIT, rounds=rounds, per_round=ADAPTIVE_PER_ROUND, sim=sim_fn
         ),
@@ -273,12 +277,35 @@ def main() -> None:
             print(f"delivery-pressure predictive interval ({run['method']}):")
             print(f"  {line}")
 
+    # Item 5: the two surrogates on identical held-out data.
+    surrogates = [r for r in runs if r.get("heldout")]
+    if surrogates:
+        print()
+        print("held-out error, GP vs gradient-boosted trees (same sample, same split):")
+        chead = f"{'target':20s} " + " ".join(f"{r['surrogate_kind']:>18s}" for r in surrogates)
+        print(chead)
+        print("-" * len(chead))
+        for target in surrogates[0]["heldout"]:
+            cells = []
+            for run in surrogates:
+                m = run["heldout"][target]
+                cells.append(f"R2 {m['r2']:.3f} MAE {m['mae']:>7.3g}")
+            print(f"{target:20s} " + " ".join(f"{c:>18s}" for c in cells))
+        for run in surrogates:
+            n_test = int(round(budget * 0.2))
+            worst = max(run["heldout"], key=lambda k: run["heldout"][k]["mae"])
+            print(
+                f"  {run['method']}: worst held-out MAE {run['heldout'][worst]['mae']:.3g} "
+                f"on {worst} (n_test={n_test}); simulator calls {run['simulator_calls']}, "
+                f"wall clock {run['wall_time_s']:.1f} s"
+            )
+
     # The question item 2 asks: does the surrogate win on wall clock, not just
     # on call count?
     base = direct["wall_time_s"]
     if slow:
         print()
-    for run in (runs[1:3] if slow else []):
+    for run in (runs[1:4] if slow else []):
         if run["feasible"] and base > 0:
             delta = 100.0 * (run["wall_time_s"] - base) / base
             print(

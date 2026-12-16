@@ -10,18 +10,19 @@ This repo is a **scaffold and a benchmark**, not a study of any real pipeline. S
 
 ## Results
 
-**Slow mode is the default.** Every method now runs against the transient line-pack solver, where one call costs about 0.5 s instead of microseconds. `python scripts/run_benchmark.py` reproduces this table; the budget is 100 calls because 200 calls at half a second each puts a single run past six minutes. One full run takes about three minutes.
+**Slow mode is the default.** Every method now runs against the transient line-pack solver, where one call costs about 0.5 s instead of microseconds. `python scripts/run_benchmark.py` reproduces this table; the budget is 100 calls because 200 calls at half a second each puts a single run past six minutes. One full run takes about four minutes (221 s on the machine that produced this table).
 
 | Method | Power (MW) | Fuel gas (MMSCMD) | Delivery (bar) | Peak (bar) | Feasible | Simulator calls | Wall clock (s) |
 |---|---:|---:|---:|---:|:---:|---:|---:|
 | SLSQP directly on simulator | **1.851** | 0.01338 | 30.00 | 77.8 | yes | 137 | 65.9 |
 | Naive GP surrogate + SLSQP (n=100) | 1.885 | 0.01266 | 1.00 | 53.7 | **no** | 100 | 36.7 |
+| GBT surrogate, derivative-free proposal (n=100) | 1.696 | 0.01164 | 9.02 | 71.8 | **no** | 100 | 37.7 |
 | Adaptive GP surrogate + SLSQP (n=100) | 1.856 | 0.01343 | 30.26 | 77.9 | yes | 100 | 37.1 |
 | Random search, same budget (n=100) | 2.300 | 0.01555 | 36.40 | 70.0 | yes | 100 | 40.7 |
 | Fuel-optimal end of the trade-off curve (w=1.0) | 1.874 | 0.01337 | 30.00 | 76.7 | yes | 1 | 0.48 |
 | Transient line-pack at the SLSQP optimum (check) | 1.851 | 0.01338 | 30.00 | 77.8 | yes | 1 | 0.48 |
 
-Surrogate fit on held-out data at n=100: R² = 0.998 for power, 0.991 for delivery pressure, 0.993 for peak pressure. The GP's nominal 90% interval on delivery pressure covers 80% of the held-out points at a mean half-width of 5.15 bar.
+Surrogate fit on held-out data at n=100, on the same sample and the same 80/20 split: the GP gets R² = 0.998 for power, 0.991 for delivery pressure, 0.993 for peak pressure; gradient-boosted trees get 0.959 / 0.954 / 0.945. Mean held-out absolute error: GP 0.027 MW, 3.28 bar, 1.70 bar; trees 0.172 MW, 7.30 bar, 4.35 bar. The GP's nominal 90% interval on delivery pressure covers 80% of the held-out points at a mean half-width of 5.15 bar.
 
 Fast mode is still there for method development: `python scripts/run_benchmark.py --fast` runs the same methods on the analytic steady model with the 200-call budget.
 
@@ -29,11 +30,12 @@ Fast mode is still there for method development: `python scripts/run_benchmark.p
 |---|---:|---:|---:|---:|:---:|---:|---:|
 | SLSQP directly on simulator | **1.851** | 0.01338 | 30.00 | 77.8 | yes | 93 | 0.004 |
 | Naive GP surrogate + SLSQP (n=200) | 1.826 | 0.01313 | 28.52 | 77.3 | **no** | 200 | 0.098 |
+| GBT surrogate, derivative-free proposal (n=200) | 1.768 | 0.01238 | 21.04 | 74.5 | **no** | 200 | 0.68 |
 | Adaptive GP surrogate + SLSQP (n=200) | 1.851 | 0.01338 | 30.00 | 77.8 | yes | 200 | 2.45 |
 | Random search, same budget (n=200) | 2.300 | 0.01555 | 36.40 | 70.0 | yes | 200 | 0.003 |
 | Fuel-optimal end of the trade-off curve (w=1.0) | 1.874 | 0.01337 | 30.00 | 76.7 | yes | 1 | 0.00 |
 
-Fast-mode R²: 1.000 power, 0.986 delivery, 0.991 peak; the 90% delivery interval covers 75% of the held-out points at a mean half-width of 4.55 bar.
+Fast-mode R² at n=200: GP 1.000 power, 0.986 delivery, 0.991 peak; trees 0.966 / 0.953 / 0.981. Held-out MAE: GP 0.009 MW, 3.34 bar, 1.59 bar; trees 0.134 MW, 6.60 bar, 2.27 bar. The 90% delivery interval covers 75% of the held-out points at a mean half-width of 4.55 bar.
 
 ### Three things worth reading off the tables
 
@@ -98,6 +100,48 @@ instead of a hand-tuned margin. An unexplored corner becomes infeasible by
 construction, and the slow-mode result moves from 1.956 MW to 1.856 MW at the same
 100 calls. The margin was never a number anyone could defend; the standard
 deviation is at least the model's own.
+
+### Item 5: a second surrogate — gradient-boosted trees
+
+`src/surrogate.py` now carries a second model, `GBTSurrogate`: one
+`GradientBoostingRegressor` per target (400 trees, depth 3, learning rate 0.05),
+fitted on exactly the same Latin-hypercube sample, with the same seed and the same
+80/20 split as the GP, so the two held-out errors are measured on identical points.
+Both rows are in the table above and the benchmark prints the comparison.
+
+**On held-out error the GP wins, and not narrowly.** At n=100 the trees get
+R² = 0.954 delivery, 0.945 peak, 0.959 power against the GP's 0.991 / 0.993 / 0.998.
+In bars and megawatts, which is what the optimiser actually feels, the trees are
+roughly twice as wrong on delivery pressure (MAE 7.30 vs 3.28 bar), two and a half
+times as wrong on peak pressure (4.35 vs 1.70 bar) and six times as wrong on power
+(0.172 vs 0.027 MW). The fast-mode run at n=200 says the same thing.
+
+That is not the result one might expect from the usual "trees beat kernels on tabular
+data" folklore, and the reason is visible in the problem: three smooth inputs, 80
+training points, and a target — delivery pressure — that falls off a cliff at the far
+corner of the box. A boosted ensemble can only answer with the average of the leaf a
+point lands in, so it smooths that cliff into a staircase; the GP's RBF kernel, given
+the same 80 points, interpolates the smooth part and is honest about the rest.
+
+**Trees also break the optimiser, in two ways.** First, an ensemble has no predictive
+variance, so there is no `mu - beta * sigma` margin to constrain on: `predict(...,
+return_std=True)` raises rather than returning a fake zero. The adaptive scheme from
+item 4 cannot be built on this model at all. Second, the fitted surface is piecewise
+constant, so the finite-difference gradient SLSQP relies on is zero almost everywhere;
+pointed at the tree surrogate, SLSQP either stalls where it starts or drifts to a point
+the model never meant to recommend. The row in the table therefore uses a
+derivative-free proposal — a 20 000-point candidate cloud scored on the surrogate,
+then a Nelder-Mead polish on a penalised objective — which costs no extra simulator
+calls (0.30 s of surrogate evaluation).
+
+The result is the same failure mode as the naive GP, only louder. The trees predict
+40.8 bar of delivery at the point they choose; the simulator delivers 9.02 bar. The
+reported 1.696 MW and 0.01164 MMSCMD are not a better optimum, they are the same
+cheat: a model that is over-confident exactly where the constraint bites, with no
+interval to warn anyone. The trees are not even cheaper to fit here: 0.35 s against
+0.05 s for the GP, whose kernel is nearly free at 80 points and three inputs. They
+need no kernel hyperparameters, and that is all they buy — at the price of the
+calibrated statement of uncertainty that made the surrogate usable at all.
 
 ### The honest caveat
 
