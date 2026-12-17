@@ -164,13 +164,26 @@ def heldout_metrics(mu_te, y_te) -> dict:
     }
 
 
-def optimise_surrogate(n_samples: int = 200, seed: int = 0, sim=simulate):
+def optimise_surrogate(n_samples: int = 200, seed: int = 0, sim=simulate,
+                       data=None):
+    """GP surrogate + SLSQP on the surrogate, scored once on the simulator.
+
+    `data` is an optional pre-built `(X, y)` sample. Item 6's budget sweep
+    passes the sample already drawn for the matching budget rather than paying
+    for the same Latin-hypercube points twice; when it is None the sample is
+    built here, exactly as before.
+    """
     t0 = time.perf_counter()
-    X, y = build_dataset(n_samples, seed=seed, sim=sim)
+    if data is None:
+        X, y = build_dataset(n_samples, seed=seed, sim=sim)
+    else:
+        X, y = data
     t_data = time.perf_counter() - t0
 
     X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=seed)
+    t_fit_start = time.perf_counter()
     model = fit_surrogate(X_tr, y_tr, seed=seed)
+    t_fit = time.perf_counter() - t_fit_start
     mu_te, sd_te = model.predict(X_te, return_std=True)
     heldout = heldout_metrics(mu_te, y_te)
     r2 = {name: heldout[name]["r2"] for name in TARGETS}
@@ -248,6 +261,12 @@ def optimise_surrogate(n_samples: int = 200, seed: int = 0, sim=simulate):
         "heldout": heldout,
         "surrogate_kind": "GP",
         "delivery_pi": pi,
+        # Item 6: the sample and the timing split, so a budget sweep can reuse
+        # the points this budget already paid for and read cost per stage.
+        "dataset": (X, y),
+        "data_time_s": t_data,
+        "fit_time_s": t_fit,
+        "opt_time_s": t_opt,
     }
 
 
@@ -496,3 +515,114 @@ def optimise_surrogate_adaptive(n_init: int = 40, rounds: int = 8, per_round: in
         "wall_time_s": elapsed,
         "detail": f"{rounds} rounds, delivery LCB / peak UCB at {beta:.3f} sigma",
     }
+
+
+# ---------------------------------------------------------------------------
+# Item 6: the training budget. How far does the surrogate's answer move when
+# the sample it is fitted on gets cheaper?
+#
+# The error axis is power: the simulator's power at the point the surrogate
+# chooses, minus the power at the direct optimum, so a positive number is a
+# surrogate answer that costs more to run the line. The cost axis is the
+# simulator calls the sample took -- and, measured, the wall clock those calls
+# burned, which is the only cost that matters in slow mode.
+#
+# The slow-mode budget is 100 calls (see scripts/run_benchmark.py), so the
+# transient sweep covers the budgets that fit inside one run: 50 and 100. The
+# fast-mode sweep covers the full 50/100/200/400 the roadmap asks for.
+# ---------------------------------------------------------------------------
+
+BUDGETS_FAST = (50, 100, 200, 400)
+BUDGETS_SLOW = (50, 100)
+
+
+def budget_sweep_point(n_samples: int, reference_power: float, seed: int = 0,
+                       sim=simulate, data=None, data_time_s=None) -> dict:
+    """One point of the learning curve: fit at `n_samples`, score on the simulator.
+
+    `reference_power` is the power at the direct optimum on the same simulator,
+    so the error is measured against the best answer available, not against
+    another surrogate.
+
+    `data_time_s` attributes the cost of a reused sample to this point: when a
+    budget's points were already drawn (and paid for) by another row of the run,
+    the curve still reports what that sample cost, rather than reporting a free
+    lunch. The detail line says the sample was reused, not re-drawn.
+    """
+    row = optimise_surrogate(n_samples=n_samples, seed=seed, sim=sim, data=data)
+    reused = data is not None
+    if reused and data_time_s is not None:
+        row["data_time_s"] = float(data_time_s)
+        row["wall_time_s"] = (
+            float(data_time_s) + row["fit_time_s"] + row["opt_time_s"]
+        )
+    power = float(row["power_mw"])
+    error = power - float(reference_power)
+    pct = 100.0 * error / abs(float(reference_power))
+    r2 = row["surrogate_r2"]
+    row["method"] = f"GP budget sweep (n={n_samples})"
+    row["power_error_mw"] = error
+    row["power_error_pct"] = pct
+    row["detail"] = (
+        f"power {power:.4f} MW vs {reference_power:.4f} MW direct "
+        f"({error:+.4f} MW, {pct:+.2f}%); delivery {row['delivery_bar']:.2f} bar, "
+        f"feasible={row['feasible']}; held-out R2 power={r2['power_mw']:.3f}, "
+        f"delivery={r2['delivery_bar']:.3f}; sample {row['data_time_s']:.2f} s"
+        f"{' (reused from the matching row, not re-drawn)' if reused else ''}, "
+        f"fit {row['fit_time_s']:.2f} s, search {row['opt_time_s']:.2f} s"
+    )
+    return row
+
+
+def plot_budget_sweep(points: list[dict], path, mode: str) -> bool:
+    """Draw power error against cost. Returns False if matplotlib is absent.
+
+    Left panel: error against the simulator calls the sample cost. Right panel:
+    the same error against the wall clock those calls took, which is the axis
+    slow mode is actually about.
+    """
+    try:
+        import matplotlib
+    except ImportError:
+        return False
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import NullFormatter
+
+    n = [p["simulator_calls"] for p in points]
+    err = [p["power_error_mw"] for p in points]
+    cost = [p["data_time_s"] for p in points]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.5, 3.8), dpi=140)
+    ax1.plot(n, err, "o-", color="#1f4e79", lw=1.6, ms=6)
+    ax1.axhline(0.0, color="#888", lw=0.9, ls="--")
+    for x, y in zip(n, err):
+        ax1.annotate(f"{y:+.3f}", (x, y), textcoords="offset points",
+                     xytext=(0, 8), ha="center", fontsize=8)
+    ax1.set_xlabel("simulator calls in the training sample")
+    ax1.set_ylabel("power error vs direct optimum (MW)")
+    ax1.set_title("power error against sampling budget", fontsize=10)
+    ax1.set_xscale("log")
+    ax1.set_xticks(n)
+    ax1.set_xticklabels([str(v) for v in n])
+    ax1.xaxis.set_minor_formatter(NullFormatter())
+    ax1.grid(alpha=0.25)
+
+    ax2.plot(cost, err, "s-", color="#a0522d", lw=1.6, ms=6)
+    ax2.axhline(0.0, color="#888", lw=0.9, ls="--")
+    for x, y in zip(cost, err):
+        ax2.annotate(f"{y:+.3f}", (x, y), textcoords="offset points",
+                     xytext=(0, 8), ha="center", fontsize=8)
+    ax2.set_xlabel("wall clock to collect the sample (s)")
+    ax2.set_ylabel("power error vs direct optimum (MW)")
+    ax2.set_title(f"power error against cost ({mode} simulator)", fontsize=10)
+    ax2.grid(alpha=0.25)
+
+    fig.suptitle(
+        f"GP training-budget sweep, {mode} backend: power error against cost",
+        fontsize=11,
+    )
+    fig.tight_layout()
+    fig.savefig(path, bbox_inches="tight")
+    plt.close(fig)
+    return True

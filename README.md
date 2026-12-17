@@ -24,6 +24,8 @@ This repo is a **scaffold and a benchmark**, not a study of any real pipeline. S
 
 Surrogate fit on held-out data at n=100, on the same sample and the same 80/20 split: the GP gets R² = 0.998 for power, 0.991 for delivery pressure, 0.993 for peak pressure; gradient-boosted trees get 0.959 / 0.954 / 0.945. Mean held-out absolute error: GP 0.027 MW, 3.28 bar, 1.70 bar; trees 0.172 MW, 7.30 bar, 4.35 bar. The GP's nominal 90% interval on delivery pressure covers 80% of the held-out points at a mean half-width of 5.15 bar.
 
+The training-budget sweep (item 6) adds one row per budget to `results/results.csv` and writes the full curve to `results/budget_sweep.csv` and `results/budget_sweep.png`; it is read off in its own section below.
+
 Fast mode is still there for method development: `python scripts/run_benchmark.py --fast` runs the same methods on the analytic steady model with the 200-call budget.
 
 | Method | Power (MW) | Fuel gas (MMSCMD) | Delivery (bar) | Peak (bar) | Feasible | Simulator calls | Wall clock (s) |
@@ -143,6 +145,46 @@ interval to warn anyone. The trees are not even cheaper to fit here: 0.35 s agai
 need no kernel hyperparameters, and that is all they buy — at the price of the
 calibrated statement of uncertainty that made the surrogate usable at all.
 
+### Item 6: the training budget — power error against cost
+
+`src/surrogate.py` now carries `budget_sweep_point()` and `plot_budget_sweep()`,
+and `scripts/run_benchmark.py` runs the sweep on whichever simulator the run uses.
+Each point fits the GP on a Latin-hypercube sample of the stated size, optimises
+the surrogate exactly as the naive row does, and scores the point it chose on the
+simulator. The error is measured against the power at the **direct** optimum
+(1.8511 MW) on the same backend, so the curve says how much power a cheaper
+sample costs, not how one surrogate compares with another. Cost is the simulator
+calls the sample took and the wall clock they burned.
+
+The slow-mode budget is 100 calls, so the transient sweep covers the two budgets
+that fit inside one run; the full 50/100/200/400 sweep runs in fast mode.
+
+| Budget (calls) | Power (MW) | Error vs direct (MW) | Delivery (bar) | Peak (bar) | Feasible | Held-out R² power | Sample cost (s) | Fit (s) |
+|---|---:|---:|---:|---:|:---:|---:|---:|---:|
+| 50 | 1.814 | −0.037 (−2.0%) | 27.76 | 77.0 | **no** | 0.995 | 18.4 | 0.04 |
+| 100 | 1.885 | +0.034 (+1.8%) | 1.00 | 53.7 | **no** | 0.998 | 36.9 | 0.05 |
+
+**The curve does not converge, and the sign flip is the result.** At 50 calls the
+surrogate reports 1.814 MW — cheaper than the true optimum — by proposing a point
+that delivers 27.8 bar against a 30 bar minimum. At 100 calls it goes the other
+way, +0.034 MW, and the point it proposes collapses the line to 1.00 bar. Neither
+point is an operating point, so neither error is a measure of quality: the naive
+surrogate's power error is dominated by *where* it cheats, not by how well it fits.
+Its held-out power R² barely moves across the sweep (0.995 to 0.998), which is the
+warning — held-out error on power is the wrong diagnostic for a model that is
+asked to decide feasibility on delivery pressure, where R² goes 0.879 → 0.991.
+
+The fast-mode run of the same sweep, with all four budgets, says the same thing
+more bluntly: +0.323 MW at 50 samples, +0.015 at 100, −0.025 at 200 and −0.017 at
+400, and the 400-sample point is still infeasible (29.0 bar delivered). Four
+times the sampling budget does not buy a feasible answer from this surrogate. The
+budget was never the binding constraint; the constraint handling is.
+
+That is the honest reading of item 6, and it is why item 6 does not change the
+recommendation: the adaptive surrogate, which spends its budget where the
+confidence bound is violated instead of spreading it over a Latin hypercube, is
+still the only surrogate row that lands feasible.
+
 ### The honest caveat
 
 Direct SLSQP still wins on solution quality, and on wall clock too whenever one simulation is cheap. What slow mode shows is narrower than "surrogates pay": at this problem size a surrogate pays back its sampling budget only if the direct method needs several times more calls than the surrogate's fixed budget, and here it needs only 1.4x. The 200-call fast-mode run is dominated by surrogate training time (2.8 s), not simulation, which is why call count was the only meaningful axis there.
@@ -172,8 +214,10 @@ python scripts/run_benchmark.py          # slow mode, ~3 min, writes results/res
 python scripts/run_benchmark.py --fast   # steady model, ~5 s
 ```
 
-Writes `results/results.csv`, `results/fuel_tradeoff.csv` and prints the tables above,
-including the GP's delivery-pressure predictive interval. Everything is seeded, so the operating points are stable; wall-clock columns vary with the machine and with load.
+Writes `results/results.csv`, `results/fuel_tradeoff.csv`, `results/budget_sweep.csv`,
+`results/budget_sweep.png` and prints the tables above, including the GP's
+delivery-pressure predictive interval and the training-budget sweep. Everything is
+seeded, so the operating points are stable; wall-clock columns vary with the machine and with load.
 
 ## Layout
 
@@ -181,9 +225,11 @@ including the GP's delivery-pressure predictive interval. Everything is seeded, 
 src/network.py       steady-state line model, line-pack transient mode, fuel-gas model, constants
 src/optimize.py      SLSQP directly on the simulator, power/fuel weighted-sum sweep
 src/surrogate.py     Latin hypercube sampling, Gaussian-process surrogate with predictive
-                     intervals, naive and adaptive (confidence-bound) searches
+                     intervals, naive and adaptive (confidence-bound) searches,
+                     training-budget sweep and its figure
 scripts/run_benchmark.py   runs every method in slow (transient) or fast mode, writes
-                     results/results.csv and results/fuel_tradeoff.csv
+                     results/results.csv, results/fuel_tradeoff.csv,
+                     results/budget_sweep.csv and results/budget_sweep.png
 ROADMAP.md           the next twelve weeks of work
 ```
 

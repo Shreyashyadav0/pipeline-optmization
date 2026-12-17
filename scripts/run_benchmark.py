@@ -36,11 +36,15 @@ from src.optimize import (                      # noqa: E402
     optimise_true,
 )
 from src.surrogate import (                      # noqa: E402
+    BUDGETS_FAST,
+    BUDGETS_SLOW,
+    budget_sweep_point,
     delivery_interval_report,
     optimise_random_search,
     optimise_surrogate,
     optimise_surrogate_adaptive,
     optimise_surrogate_gbt,
+    plot_budget_sweep,
 )
 
 BUDGET_FAST = 200
@@ -49,6 +53,8 @@ ADAPTIVE_N_INIT = 40
 ADAPTIVE_PER_ROUND = 19
 OUT = ROOT / "results" / "results.csv"
 TRADEOFF_OUT = ROOT / "results" / "fuel_tradeoff.csv"
+SWEEP_OUT = ROOT / "results" / "budget_sweep.csv"
+SWEEP_PNG = ROOT / "results" / "budget_sweep.png"
 FIELDS = [
     "method",
     "power_mw",
@@ -187,6 +193,29 @@ def main() -> None:
     backend = "transient" if slow else "steady"
     runs.append(fuel_optimum_row(curve[-1], sim_fn, backend))
 
+    # Item 6: the training budget. Fit the GP at each budget, optimise the
+    # surrogate, and score the point it chose on this run's simulator, so every
+    # point of the curve is measured against the same direct optimum as every
+    # other row. Slow mode covers the budgets that fit its 100-call budget; the
+    # full 50/100/200/400 sweep runs in fast mode. When a budget coincides with
+    # the naive GP row's, that row's sample is reused rather than paid for twice.
+    budgets = BUDGETS_SLOW if slow else BUDGETS_FAST
+    gp_row = runs[1]
+    sweep = []
+    for n_samples in budgets:
+        reuse = gp_row["dataset"] if n_samples == gp_row["simulator_calls"] else None
+        sweep.append(
+            budget_sweep_point(
+                n_samples,
+                reference_power=direct["power_mw"],
+                sim=sim_fn,
+                data=reuse,
+                data_time_s=gp_row["data_time_s"] if reuse is not None else None,
+            )
+        )
+    main_runs = list(runs)
+    runs.extend(sweep)
+
     # Fuel is a closed-form function of the ratios, so every row gets it for
     # free -- no extra simulator call, and no surrogate in the way.
     for run in runs:
@@ -233,6 +262,55 @@ def main() -> None:
                 }
             )
 
+    # Item 6: the learning curve as data, then as a figure.
+    with SWEEP_OUT.open("w", newline="") as fh:
+        writer = csv.DictWriter(
+            fh,
+            fieldnames=[
+                "budget",
+                "power_mw",
+                "power_error_mw",
+                "power_error_pct",
+                "delivery_bar",
+                "max_pressure_bar",
+                "feasible",
+                "r2_power",
+                "r2_delivery",
+                "mae_power",
+                "sample_time_s",
+                "fit_time_s",
+                "search_time_s",
+                "wall_time_s",
+                "ratios",
+                "detail",
+            ],
+        )
+        writer.writeheader()
+        for point in sweep:
+            writer.writerow(
+                {
+                    "budget": point["simulator_calls"],
+                    "power_mw": point["power_mw"],
+                    "power_error_mw": point["power_error_mw"],
+                    "power_error_pct": point["power_error_pct"],
+                    "delivery_bar": point["delivery_bar"],
+                    "max_pressure_bar": point["max_pressure_bar"],
+                    "feasible": point["feasible"],
+                    "r2_power": point["surrogate_r2"]["power_mw"],
+                    "r2_delivery": point["surrogate_r2"]["delivery_bar"],
+                    "mae_power": point["heldout"]["power_mw"]["mae"],
+                    "sample_time_s": point["data_time_s"],
+                    "fit_time_s": point["fit_time_s"],
+                    "search_time_s": point["opt_time_s"],
+                    "wall_time_s": point["wall_time_s"],
+                    "ratios": np.array2string(
+                        np.asarray(point["ratios"]), precision=5
+                    ),
+                    "detail": point["detail"],
+                }
+            )
+    plotted = plot_budget_sweep(sweep, SWEEP_PNG, backend)
+
     print(f"wrote {OUT.relative_to(ROOT)} and {TRADEOFF_OUT.relative_to(ROOT)}")
     print(
         f"mode: {'slow (transient, ~0.5 s/call)' if slow else 'fast (steady analytic)'}"
@@ -266,11 +344,35 @@ def main() -> None:
             f"{np.array2string(np.asarray(point['ratios']), precision=3):>24s}"
         )
     print()
-    for run in runs:
+    for run in main_runs:
         print(f"  {run['method']}: {run['detail']}")
 
+    # Item 6: power error against cost, one row per training budget.
+    print()
+    print(f"training-budget sweep ({backend} simulator, error vs "
+          f"{direct['power_mw']:.4f} MW direct optimum):")
+    shead = (
+        f"{'n':>5s} {'power_MW':>9s} {'error_MW':>9s} {'error_%':>8s} "
+        f"{'R2_power':>9s} {'sample_s':>9s} {'fit_s':>6s} {'ok':>4s}"
+    )
+    print(shead)
+    print("-" * len(shead))
+    for point in sweep:
+        print(
+            f"{point['simulator_calls']:5d} {point['power_mw']:9.4f} "
+            f"{point['power_error_mw']:+9.4f} {point['power_error_pct']:+8.2f} "
+            f"{point['surrogate_r2']['power_mw']:9.3f} {point['data_time_s']:9.2f} "
+            f"{point['fit_time_s']:6.2f} {str(point['feasible']):>4s}"
+        )
+    if plotted:
+        print(f"  figure: {SWEEP_PNG.relative_to(ROOT)} and "
+              f"{SWEEP_OUT.relative_to(ROOT)}")
+    else:
+        print("  matplotlib not installed: wrote the curve as "
+              f"{SWEEP_OUT.relative_to(ROOT)} only, no figure")
+
     # Item 4: the GP's predictive interval on delivery pressure.
-    for run in runs:
+    for run in main_runs:
         line = delivery_interval_report(run)
         if line:
             print()
@@ -278,7 +380,7 @@ def main() -> None:
             print(f"  {line}")
 
     # Item 5: the two surrogates on identical held-out data.
-    surrogates = [r for r in runs if r.get("heldout")]
+    surrogates = [r for r in main_runs if r.get("heldout")]
     if surrogates:
         print()
         print("held-out error, GP vs gradient-boosted trees (same sample, same split):")

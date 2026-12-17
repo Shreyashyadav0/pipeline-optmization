@@ -14,7 +14,7 @@ benchmark already exposes or adds a piece the dissertation will need.
 
 - [x] 4. Replace the MLP with a Gaussian process and report predictive intervals on delivery pressure. The peak-pressure R² of 0.69 says the current model is weakest exactly where feasibility is decided.
 - [x] 5. Add a second surrogate — gradient-boosted trees — and compare on held-out error.
-- [ ] 6. Sweep the training budget (50, 100, 200, 400 samples) and plot power error against cost.
+- [x] 6. Sweep the training budget (50, 100, 200, 400 samples) and plot power error against cost.
 
 ## Weeks 7-9: harder network
 
