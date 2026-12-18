@@ -24,15 +24,20 @@ sys.path.insert(0, str(ROOT))
 import numpy as np                              # noqa: E402
 
 from src.network import (                       # noqa: E402
+    BRANCH_MIN_BAR,
+    BRANCH_NAMES,
     Q_MMSCMD,
     TRANSIENT_DT_DAYS as TRANSIENT_DT,
     fuel_gas_mmscmd,
     simulate,
+    simulate_branched,
+    simulate_branched_transient,
     simulate_transient,
 )
 from src.optimize import (                      # noqa: E402
     TRADEOFF_WEIGHTS,
     fuel_tradeoff_curve,
+    optimise_branched,
     optimise_true,
 )
 from src.surrogate import (                      # noqa: E402
@@ -153,6 +158,40 @@ def fuel_optimum_row(point: dict, sim_fn, backend: str) -> dict:
     }
 
 
+def branched_transient_check(x) -> dict:
+    """Score the branched optimum with the trunk solved as a line-pack transient.
+
+    The fork and the branches are passive at steady state, so the transient
+    trunk and the steady model must agree at the fork; the row reports by how
+    much they do. It is also the only slow-mode cost the branched rows add --
+    one transient call, not one per SLSQP iteration.
+    """
+    run = simulate_branched_transient(x)
+    steady = simulate_branched(x)
+    deviation = abs(run.split_node_bar - steady.split_node_bar)
+    return {
+        "method": "Branched transient trunk @ SLSQP opt (check)",
+        "power_mw": run.power_mw,
+        "fuel_mmscmd": run.fuel_mmscmd,
+        "delivery_bar": run.delivery_bar,
+        "max_pressure_bar": run.max_pressure_bar,
+        "feasible": run.feasible,
+        "simulator_calls": 1,
+        "wall_time_s": run.wall_time_s,
+        "ratios": x,
+        "detail": (
+            f"trunk on the transient, branches closed-form; fork "
+            f"{run.split_node_bar:.2f} bar vs {steady.split_node_bar:.2f} bar steady "
+            f"(|dp| {deviation:.1e} bar), "
+            + ", ".join(
+                f"{name} {value:.2f} bar"
+                for name, value in zip(BRANCH_NAMES, run.deliveries)
+            )
+            + f"; {run.wall_time_s:.2f} s per simulation"
+        ),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -193,6 +232,18 @@ def main() -> None:
     backend = "transient" if slow else "steady"
     runs.append(fuel_optimum_row(curve[-1], sim_fn, backend))
 
+    # Item 7: the branched network. The decision vector now carries the flow
+    # split as well as the three ratios, so SLSQP chooses how much gas goes
+    # each way. The second run pins the split at 0.50 and re-optimises the
+    # ratios, which is what the split is worth: same network, same two
+    # contracts, one decision fewer. The search runs on the branched steady
+    # model (microseconds per call, like the fuel sweep); the optimum is then
+    # scored once on this run's slow-mode backend.
+    branched = optimise_branched()
+    branched_fixed = optimise_branched(split_fixed=0.50, x0=branched["ratios"])
+    runs.extend([branched, branched_fixed])
+    runs.append(branched_transient_check(branched["ratios"]))
+
     # Item 6: the training budget. Fit the GP at each budget, optimise the
     # surrogate, and score the point it chose on this run's simulator, so every
     # point of the curve is measured against the same direct optimum as every
@@ -219,7 +270,7 @@ def main() -> None:
     # Fuel is a closed-form function of the ratios, so every row gets it for
     # free -- no extra simulator call, and no surrogate in the way.
     for run in runs:
-        if run.get("ratios") is not None:
+        if run.get("fuel_mmscmd") is None and run.get("ratios") is not None:
             run["fuel_mmscmd"] = fuel_gas_mmscmd(run["ratios"])
 
     total = time.perf_counter() - t_start
@@ -346,6 +397,25 @@ def main() -> None:
     print()
     for run in main_runs:
         print(f"  {run['method']}: {run['detail']}")
+
+    # Item 7: what the flow split is worth.
+    print()
+    print("branched network, two delivery points (split = share of throughput on branch A):")
+    print(
+        f"  free split: s = {float(branched['ratios'][-1]):.3f}, "
+        f"power {branched['power_mw']:.4f} MW, "
+        + ", ".join(
+            f"{name} {value:.2f} bar (min {p_min:.0f})"
+            for name, value, p_min in zip(
+                BRANCH_NAMES, simulate_branched(branched["ratios"]).deliveries, BRANCH_MIN_BAR
+            )
+        )
+    )
+    print(
+        f"  split fixed at 0.50: power {branched_fixed['power_mw']:.4f} MW "
+        f"({branched_fixed['power_mw'] - branched['power_mw']:+.4f} MW, "
+        f"{100.0 * (branched_fixed['power_mw'] - branched['power_mw']) / branched['power_mw']:+.2f}%)"
+    )
 
     # Item 6: power error against cost, one row per training budget.
     print()

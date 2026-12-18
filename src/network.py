@@ -336,3 +336,154 @@ def simulate_transient(
         fuel_mmscmd=fuel_gas_mmscmd(ratios),
         violations=violations,
     )
+
+
+# ---- branched configuration: two delivery points and a flow split -----------
+#
+# Roadmap item 7. After the third station the line forks. Branch A -- 90 km of
+# 0.50 m pipe -- feeds delivery point A, which is under a 30 bar contract;
+# branch B -- 60 km of 0.55 m pipe -- feeds point B under a 27 bar contract.
+# The split fraction `s`, the share of the throughput that goes down branch A,
+# is now a decision variable alongside the three ratios, so the decision vector
+# is (r0, r1, r2, s) and the optimiser chooses how much gas goes each way.
+#
+# The split is not free to ignore. Branch A is the longer, narrower leg, so
+# pushing flow its way costs far more pressure per unit of flow than branch B
+# does; but starving A breaks its 30 bar contract while starving B breaks the
+# 27 bar one. At the optimum both contracts are active at once and `s` is what
+# balances them: at s = 0.33 the fork needs 33.8 bar, at s = 0.50 it needs
+# 38.2 bar to satisfy the same two contracts, which is compression power the
+# operator pays for.
+#
+# The fork itself is passive: it passes no gas, it only divides the flow, so
+# the power and fuel are those of the three trunk stations and the split
+# enters through the two branch pressure drops.
+
+BRANCHES = (
+    ("A", 90.0, 0.50, 30.0),
+    ("B", 60.0, 0.55, 27.0),
+)
+BRANCH_NAMES = tuple(name for name, *_ in BRANCHES)
+BRANCH_RESISTANCE = np.array([pipe_resistance(L, D) for _, L, D, _ in BRANCHES])
+BRANCH_MIN_BAR = np.array([p_min for *_, p_min in BRANCHES])
+SPLIT_BOUNDS = (0.20, 0.80)      # fraction of throughput down branch A
+N_DECISION = len(STATION_PIPE_INDEX) + 1   # three ratios plus the split
+
+
+@dataclass
+class BranchedResult:
+    power_mw: float
+    fuel_mmscmd: float
+    split: float
+    deliveries: list[float]
+    delivery_bar: float          # the binding (lowest) delivery pressure
+    split_node_bar: float
+    max_pressure_bar: float
+    feasible: bool
+    violations: list[str] = field(default_factory=list)
+    wall_time_s: float = 0.0
+    backend: str = "steady"
+
+
+def branch_deliveries(split_node_bar: float, split: float) -> np.ndarray:
+    """Pressure at each branch's delivery point for a fork pressure and a split."""
+    flows = np.array([split, 1.0 - split]) * Q_MMSCMD
+    radicand = split_node_bar ** 2 - BRANCH_RESISTANCE * flows ** 2
+    return np.sqrt(np.maximum(radicand, 0.0))
+
+
+def _score_branched(x, split_node_bar, max_pressure_bar) -> BranchedResult:
+    """Assemble a branched result from the trunk's fork pressure and peak."""
+    x = np.asarray(x, dtype=float).ravel()
+    ratios = x[:-1]
+    split = float(x[-1])
+
+    deliveries = branch_deliveries(split_node_bar, split)
+    violations: list[str] = []
+    if ratios.size != len(STATION_PIPE_INDEX):
+        raise ValueError(
+            f"expected {len(STATION_PIPE_INDEX)} ratios, got {ratios.size}"
+        )
+    if not (RATIO_BOUNDS[0] - 1e-9 <= ratios).all() or not (
+        ratios <= RATIO_BOUNDS[1] + 1e-9
+    ).all():
+        violations.append("ratio outside bounds")
+    if not (SPLIT_BOUNDS[0] - 1e-9 <= split <= SPLIT_BOUNDS[1] + 1e-9):
+        violations.append("flow split outside bounds")
+    if split_node_bar <= _RADICAND_FLOOR:
+        violations.append("pressure collapse at the fork")
+    for name, delivery, p_min in zip(BRANCH_NAMES, deliveries, BRANCH_MIN_BAR):
+        if delivery < p_min - PRESSURE_TOL:
+            violations.append(f"delivery {name} below {p_min:.0f} bar")
+    if max_pressure_bar > MAOP_BAR + PRESSURE_TOL:
+        violations.append("MAOP exceeded")
+
+    power = float(
+        POWER_COEF * Q_MMSCMD * sum(float(r) ** HEAD_EXP - 1.0 for r in ratios)
+    )
+    return BranchedResult(
+        power_mw=power,
+        fuel_mmscmd=fuel_gas_mmscmd(ratios),
+        split=split,
+        deliveries=[float(d) for d in deliveries],
+        delivery_bar=float(deliveries.min()),
+        split_node_bar=float(split_node_bar),
+        max_pressure_bar=float(max_pressure_bar),
+        feasible=not violations,
+        violations=violations,
+    )
+
+
+def simulate_branched(x) -> BranchedResult:
+    """Run the branched network for (r0, r1, r2, split) on the steady model."""
+    x = np.asarray(x, dtype=float).ravel()
+    if x.size != N_DECISION:
+        raise ValueError(f"expected {N_DECISION} decisions, got {x.size}")
+    ratios = x[:-1]
+
+    pressure = SUPPLY_BAR
+    pressures: list[float] = []
+    collapsed = False
+    for i, R in enumerate(RESISTANCE):
+        if i in STATION_PIPE_INDEX:
+            pressure *= float(ratios[STATION_PIPE_INDEX.index(i)])
+        radicand = pressure ** 2 - R * Q_MMSCMD ** 2
+        if radicand <= _RADICAND_FLOOR:
+            collapsed = True
+            pressure = 0.0
+            pressures.append(0.0)
+            continue
+        pressure = float(np.sqrt(radicand))
+        pressures.append(pressure)
+
+    result = _score_branched(
+        x, pressures[-1], max([SUPPLY_BAR, *pressures])
+    )
+    if collapsed:
+        result.violations.insert(0, "pressure collapse")
+        result.feasible = False
+    result.backend = "steady"
+    return result
+
+
+def simulate_branched_transient(x, **kwargs) -> BranchedResult:
+    """The branched network with the trunk solved as a line-pack transient.
+
+    The fork and the two branches are passive at steady state, so the branch
+    pressure drops are closed-form: the trunk is marched to its steady state
+    by `simulate_transient` and the two branch deliveries follow from the fork
+    pressure it returns. That keeps the slow-mode score of a branched point at
+    one transient call, and it is exact -- the branches hold no line pack that
+    the steady relation misses.
+    """
+    x = np.asarray(x, dtype=float).ravel()
+    if x.size != N_DECISION:
+        raise ValueError(f"expected {N_DECISION} decisions, got {x.size}")
+    run = simulate_transient(x[:-1], **kwargs)
+    result = _score_branched(x, run.delivery_bar, run.max_pressure_bar)
+    if not run.converged:
+        result.violations.append("transient did not converge")
+        result.feasible = False
+    result.wall_time_s = run.wall_time_s
+    result.backend = "transient"
+    return result

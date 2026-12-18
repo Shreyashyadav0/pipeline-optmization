@@ -18,7 +18,7 @@ benchmark already exposes or adds a piece the dissertation will need.
 
 ## Weeks 7-9: harder network
 
-- [ ] 7. Add a branched network with a flow split, so the decision vector includes how much gas goes each way.
+- [x] 7. Add a branched network with a flow split, so the decision vector includes how much gas goes each way.
 - [ ] 8. Add a compressor map with a surge margin constraint.
 - [ ] 9. Add a scenario sweep over demand (3, 5, 7 MMSCMD) and report how the optimal ratios move.
 

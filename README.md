@@ -2,7 +2,7 @@
 
 A small, reproducible benchmark for **surrogate-assisted optimisation on a gas transmission line**.
 
-Three compressor stations sit on a five-pipe line carrying 5 MMSCMD. You choose the three pressure ratios. You want the lowest total compression power that still delivers 30 bar at the end of the line without exceeding 85 bar anywhere. Every operating point is also scored on the fuel gas its drivers burn, and the power/fuel trade-off is swept explicitly. That is a genuinely constrained nonlinear problem, and it is the shape of problem that shows up in pipeline optimisation literature.
+Three compressor stations sit on a five-pipe line carrying 5 MMSCMD. You choose the three pressure ratios. Roadmap item 7 adds a branched variant of the same line: it forks after the third station into two delivery points, so the share of gas that goes each way becomes a fourth decision. You want the lowest total compression power that still delivers 30 bar at the end of the line without exceeding 85 bar anywhere. Every operating point is also scored on the fuel gas its drivers burn, and the power/fuel trade-off is swept explicitly. That is a genuinely constrained nonlinear problem, and it is the shape of problem that shows up in pipeline optimisation literature.
 
 This repo is a **scaffold and a benchmark**, not a study of any real pipeline. See *Scope* below.
 
@@ -21,6 +21,9 @@ This repo is a **scaffold and a benchmark**, not a study of any real pipeline. S
 | Random search, same budget (n=100) | 2.300 | 0.01555 | 36.40 | 70.0 | yes | 100 | 40.7 |
 | Fuel-optimal end of the trade-off curve (w=1.0) | 1.874 | 0.01337 | 30.00 | 76.7 | yes | 1 | 0.48 |
 | Transient line-pack at the SLSQP optimum (check) | 1.851 | 0.01338 | 30.00 | 77.8 | yes | 1 | 0.48 |
+| Branched network + flow split, SLSQP | 1.919 | 0.01412 | 30.00 (A) / 27.00 (B) | 79.4 | yes | 119 | 0.006 |
+| Branched network, split fixed at 0.50, SLSQP | 2.004 | 0.01511 | 30.00 (A) / 35.04 (B) | 81.3 | yes | 122 | 0.006 |
+| Branched transient trunk at that optimum (check) | 1.919 | 0.01412 | 30.00 (A) / 27.00 (B) | 79.4 | yes | 1 | 0.45 |
 
 Surrogate fit on held-out data at n=100, on the same sample and the same 80/20 split: the GP gets R² = 0.998 for power, 0.991 for delivery pressure, 0.993 for peak pressure; gradient-boosted trees get 0.959 / 0.954 / 0.945. Mean held-out absolute error: GP 0.027 MW, 3.28 bar, 1.70 bar; trees 0.172 MW, 7.30 bar, 4.35 bar. The GP's nominal 90% interval on delivery pressure covers 80% of the held-out points at a mean half-width of 5.15 bar.
 
@@ -185,6 +188,37 @@ recommendation: the adaptive surrogate, which spends its budget where the
 confidence bound is violated instead of spreading it over a Latin hypercube, is
 still the only surrogate row that lands feasible.
 
+### Item 7: a branched network, and what the flow split is worth
+
+After the third station the line now forks. Branch A is 90 km of 0.50 m pipe and
+feeds delivery point A under a 30 bar contract; branch B is 60 km of 0.55 m and
+feeds point B under 27 bar. The decision vector gains a fourth entry — the share
+of the 5 MMSCMD that goes down branch A — so the optimiser now chooses how much
+gas goes each way: `(r0, r1, r2, split)`. `src/network.py` carries
+`simulate_branched()`, `src/optimize.py` carries `optimise_branched()`, and both
+rows below are in `results/results.csv`.
+
+The split is a real decision, not a formatting change. Branch A is the longer and
+narrower leg, so it costs far more pressure per unit of flow, but starving it
+breaks its 30 bar contract while starving B breaks the 27 bar one. At the optimum
+**both contracts are active at once**: `[1.685, 1.000, 1.000, 0.330]` delivers
+30.00 bar at A and 27.00 bar at B off a fork pressure of 33.83 bar, for 1.9194 MW
+and 0.014116 MMSCMD of fuel. Pin the split at 0.50 and the same two contracts need
+38.21 bar at the fork — **2.0044 MW, 0.085 MW or 4.4% more compression** — because
+the gas is then being pushed down the expensive leg. That 4.4% is what the fourth
+decision buys.
+
+Two things this is not. It is not the old problem with an extra column: the
+single-line optimum `[1.656, 1.000, 1.000]` is *infeasible* here — at that fork
+pressure branch A collapses to 0 bar — so the branched optimum is a different
+operating point on a different network, and its 1.919 MW should not be read as a
+3.7% regression against 1.851 MW, only as the cost of a second delivery contract.
+And the branches carry no line pack worth solving: they are passive at steady
+state, so the slow-mode score marches the trunk on the transient and takes the two
+branch drops in closed form. The check row confirms the two agree at the fork to
+1.0e-6 bar for 0.45 s, which is why the branched search costs 6 ms on the steady
+model rather than 119 transient calls.
+
 ### The honest caveat
 
 Direct SLSQP still wins on solution quality, and on wall clock too whenever one simulation is cheap. What slow mode shows is narrower than "surrogates pay": at this problem size a surrogate pays back its sampling budget only if the direct method needs several times more calls than the surrogate's fixed budget, and here it needs only 1.4x. The 200-call fast-mode run is dominated by surrogate training time (2.8 s), not simulation, which is why call count was the only meaningful axis there.
@@ -222,8 +256,10 @@ seeded, so the operating points are stable; wall-clock columns vary with the mac
 ## Layout
 
 ```
-src/network.py       steady-state line model, line-pack transient mode, fuel-gas model, constants
-src/optimize.py      SLSQP directly on the simulator, power/fuel weighted-sum sweep
+src/network.py       steady-state line model, branched (two-delivery-point) variant, line-pack
+                     transient mode, fuel-gas model, constants
+src/optimize.py      SLSQP directly on the simulator, power/fuel weighted-sum sweep,
+                     SLSQP on the branched network with the flow split as a decision
 src/surrogate.py     Latin hypercube sampling, Gaussian-process surrogate with predictive
                      intervals, naive and adaptive (confidence-bound) searches,
                      training-budget sweep and its figure

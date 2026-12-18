@@ -14,12 +14,18 @@ import numpy as np
 from scipy.optimize import minimize
 
 from .network import (
+    BRANCH_MIN_BAR,
+    BRANCH_NAMES,
     MAOP_BAR,
     MIN_DELIVERY_BAR,
+    N_DECISION,
+    Q_MMSCMD,
     RATIO_BOUNDS,
+    SPLIT_BOUNDS,
     STATION_PIPE_INDEX,
     fuel_gas_mmscmd,
     simulate,
+    simulate_branched,
 )
 
 
@@ -163,3 +169,87 @@ def fuel_tradeoff_curve(weights=TRADEOFF_WEIGHTS, seed: int = 0) -> list[dict]:
         curve.append(point)
         x0 = point["ratios"]
     return curve
+
+
+# ---- roadmap item 7: the branched network -----------------------------------
+#
+# Same SLSQP, one more decision: the share of the throughput that goes down
+# branch A. The two branch contracts replace the single delivery constraint, so
+# the optimiser now has to satisfy two pressure floors at once, and `s` is the
+# variable that trades one against the other. `split_fixed` pins the split at a
+# constant and re-optimises only the ratios, which is how the value of choosing
+# the split is measured: same network, same contracts, one fewer decision.
+
+BRANCH_BOUNDS = [RATIO_BOUNDS] * len(STATION_PIPE_INDEX) + [SPLIT_BOUNDS]
+
+
+def _branch_delivery_constraint(x, sim, branch: int):
+    return sim(x).deliveries[branch] - BRANCH_MIN_BAR[branch]
+
+
+def _branched_maop_constraint(x, sim):
+    return MAOP_BAR - sim(x).max_pressure_bar
+
+
+def _branched_objective(x, sim):
+    return sim(x).power_mw
+
+
+def optimise_branched(split_fixed: float | None = None, x0=None, seed: int = 0) -> dict:
+    """Constrained optimum of the branched network: three ratios plus the split."""
+    sim = SimulatorCounter(simulate_branched)
+    if x0 is None:
+        x0 = np.array([1.70, 1.00, 1.05, 0.40])
+    x0 = np.array(x0, dtype=float).ravel().copy()
+
+    bounds = list(BRANCH_BOUNDS)
+    if split_fixed is not None:
+        x0[-1] = float(split_fixed)
+        bounds[-1] = (float(split_fixed), float(split_fixed))
+
+    t0 = time.perf_counter()
+    result = minimize(
+        _branched_objective,
+        x0,
+        args=(sim,),
+        method="SLSQP",
+        bounds=bounds,
+        constraints=[
+            {"type": "ineq", "fun": _branch_delivery_constraint, "args": (sim, i)}
+            for i in range(len(BRANCH_NAMES))
+        ]
+        + [{"type": "ineq", "fun": _branched_maop_constraint, "args": (sim,)}],
+        options={"maxiter": 300, "ftol": 1e-10},
+    )
+    elapsed = time.perf_counter() - t0
+
+    final = sim(result.x)
+    split = float(final.split)
+    deliveries = ", ".join(
+        f"{name} {value:.2f} bar (min {p_min:.0f})"
+        for name, value, p_min in zip(BRANCH_NAMES, final.deliveries, BRANCH_MIN_BAR)
+    )
+    label = (
+        "Branched network + flow split (SLSQP)"
+        if split_fixed is None
+        else f"Branched network, split fixed {float(split_fixed):.2f} (SLSQP)"
+    )
+    return {
+        "method": label,
+        "ratios": result.x,
+        "power_mw": final.power_mw,
+        "fuel_mmscmd": final.fuel_mmscmd,
+        "delivery_bar": final.delivery_bar,
+        "max_pressure_bar": final.max_pressure_bar,
+        "feasible": bool(final.feasible and result.success),
+        "simulator_calls": getattr(sim, "calls", None),
+        "wall_time_s": elapsed,
+        "detail": (
+            f"split {split:.3f} of {Q_MMSCMD:.0f} MMSCMD down branch A "
+            f"({(1.0 - split) * Q_MMSCMD:.2f} down branch B); delivery {deliveries}; "
+            f"fork {final.split_node_bar:.2f} bar; peak {final.max_pressure_bar:.2f} bar; "
+            f"power {final.power_mw:.4f} MW, fuel {final.fuel_mmscmd:.6f} MMSCMD; "
+            f"{result.message}"
+        ),
+        "branched": True,
+    }
