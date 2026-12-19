@@ -19,10 +19,13 @@ from .network import (
     MAOP_BAR,
     MIN_DELIVERY_BAR,
     N_DECISION,
+    OPERATING_RATIO_BOUNDS,
     Q_MMSCMD,
     RATIO_BOUNDS,
     SPLIT_BOUNDS,
     STATION_PIPE_INDEX,
+    SURGE_MARGIN_MIN,
+    SURGE_R_MAX,
     fuel_gas_mmscmd,
     simulate,
     simulate_branched,
@@ -58,10 +61,24 @@ def _maop_constraint(ratios, sim):
 
 
 def optimise_true(sim=None, x0=None, seed: int = 0, sim_fn=simulate):
-    """Constrained optimum on the real simulator."""
+    """Constrained optimum on the real simulator.
+
+    Item 8 note: the surge margin enters through the bounds, not through a
+    third constraint. At a fixed throughput the map's surge line is a constant
+    ratio cap, `SURGE_R_MAX = r_surge(Q) / (1 + SURGE_MARGIN_MIN)`, so keeping
+    the margin is exactly a bound on each ratio -- and a bound costs the
+    optimiser no simulator calls, where a constraint would cost one per
+    evaluation of every point SLSQP visits.
+    """
     sim = sim or SimulatorCounter(sim_fn)
     rng = np.random.default_rng(seed)
-    x0 = np.array(x0 if x0 is not None else rng.uniform(*RATIO_BOUNDS, len(STATION_PIPE_INDEX)))
+    # Start as before -- a draw over the mechanical bounds -- then clip it into
+    # the map's operable envelope, so the start point is unchanged wherever the
+    # surge line does not reach it.
+    x0 = np.array(
+        x0 if x0 is not None else rng.uniform(*RATIO_BOUNDS, len(STATION_PIPE_INDEX))
+    )
+    x0 = np.clip(x0, *OPERATING_RATIO_BOUNDS)
 
     t0 = time.perf_counter()
     result = minimize(
@@ -69,7 +86,7 @@ def optimise_true(sim=None, x0=None, seed: int = 0, sim_fn=simulate):
         x0,
         args=(sim,),
         method="SLSQP",
-        bounds=[RATIO_BOUNDS] * len(STATION_PIPE_INDEX),
+        bounds=[OPERATING_RATIO_BOUNDS] * len(STATION_PIPE_INDEX),
         constraints=[
             {"type": "ineq", "fun": _delivery_constraint, "args": (sim,)},
             {"type": "ineq", "fun": _maop_constraint, "args": (sim,)},
@@ -88,7 +105,10 @@ def optimise_true(sim=None, x0=None, seed: int = 0, sim_fn=simulate):
         "feasible": bool(final.feasible and result.success),
         "simulator_calls": getattr(sim, "calls", None),
         "wall_time_s": elapsed,
-        "detail": result.message,
+        "detail": (
+            f"{result.message}; tightest surge margin {final.surge_margin:.3f} "
+            f"(min {SURGE_MARGIN_MIN:.2f}, ratio cap {SURGE_R_MAX:.3f})"
+        ),
     }
 
 
@@ -125,13 +145,14 @@ def optimise_power_fuel(weight: float, x0=None, seed: int = 0, sim=None) -> dict
     x0 = np.array(
         x0 if x0 is not None else rng.uniform(*RATIO_BOUNDS, len(STATION_PIPE_INDEX))
     )
+    x0 = np.clip(x0, *OPERATING_RATIO_BOUNDS)
 
     result = minimize(
         _weighted_objective,
         x0,
         args=(sim, weight),
         method="SLSQP",
-        bounds=[RATIO_BOUNDS] * len(STATION_PIPE_INDEX),
+        bounds=[OPERATING_RATIO_BOUNDS] * len(STATION_PIPE_INDEX),
         constraints=[
             {"type": "ineq", "fun": _delivery_constraint, "args": (sim,)},
             {"type": "ineq", "fun": _maop_constraint, "args": (sim,)},
@@ -180,7 +201,7 @@ def fuel_tradeoff_curve(weights=TRADEOFF_WEIGHTS, seed: int = 0) -> list[dict]:
 # constant and re-optimises only the ratios, which is how the value of choosing
 # the split is measured: same network, same contracts, one fewer decision.
 
-BRANCH_BOUNDS = [RATIO_BOUNDS] * len(STATION_PIPE_INDEX) + [SPLIT_BOUNDS]
+BRANCH_BOUNDS = [OPERATING_RATIO_BOUNDS] * len(STATION_PIPE_INDEX) + [SPLIT_BOUNDS]
 
 
 def _branch_delivery_constraint(x, sim, branch: int):
@@ -196,10 +217,16 @@ def _branched_objective(x, sim):
 
 
 def optimise_branched(split_fixed: float | None = None, x0=None, seed: int = 0) -> dict:
-    """Constrained optimum of the branched network: three ratios plus the split."""
+    """Constrained optimum of the branched network: three ratios plus the split.
+
+    The default start sits inside the map's envelope and satisfies both branch
+    contracts, which it has to: item 8's surge cap puts the old start (r0 = 1.70)
+    outside the operable envelope, and SLSQP left at a collapsed, contract-
+    violating point finds no direction out of it.
+    """
     sim = SimulatorCounter(simulate_branched)
     if x0 is None:
-        x0 = np.array([1.70, 1.00, 1.05, 0.40])
+        x0 = np.array([1.60, 1.05, 1.02, 0.35])
     x0 = np.array(x0, dtype=float).ravel().copy()
 
     bounds = list(BRANCH_BOUNDS)
@@ -249,6 +276,7 @@ def optimise_branched(split_fixed: float | None = None, x0=None, seed: int = 0) 
             f"({(1.0 - split) * Q_MMSCMD:.2f} down branch B); delivery {deliveries}; "
             f"fork {final.split_node_bar:.2f} bar; peak {final.max_pressure_bar:.2f} bar; "
             f"power {final.power_mw:.4f} MW, fuel {final.fuel_mmscmd:.6f} MMSCMD; "
+            f"surge margin {final.surge_margin:.3f}; "
             f"{result.message}"
         ),
         "branched": True,

@@ -29,7 +29,7 @@ from sklearn.preprocessing import StandardScaler
 from .network import (
     MAOP_BAR,
     MIN_DELIVERY_BAR,
-    RATIO_BOUNDS,
+    OPERATING_RATIO_BOUNDS,
     STATION_PIPE_INDEX,
     simulate,
 )
@@ -45,7 +45,7 @@ def _evaluate(ratios, sim=simulate) -> list[float]:
 
 def build_dataset(n_samples: int, seed: int = 0, sim=simulate):
     sampler = qmc.LatinHypercube(d=N_RATIOS, seed=seed)
-    X = qmc.scale(sampler.random(n_samples), *RATIO_BOUNDS)
+    X = qmc.scale(sampler.random(n_samples), *OPERATING_RATIO_BOUNDS)
     y = np.array([_evaluate(row, sim) for row in X])
     return X, y
 
@@ -221,7 +221,7 @@ def optimise_surrogate(n_samples: int = 200, seed: int = 0, sim=simulate,
         objective,
         X[best],
         method="SLSQP",
-        bounds=[RATIO_BOUNDS] * N_RATIOS,
+        bounds=[OPERATING_RATIO_BOUNDS] * N_RATIOS,
         constraints=[
             {"type": "ineq", "fun": delivery_constraint},
             {"type": "ineq", "fun": maop_constraint},
@@ -282,7 +282,7 @@ def gbt_propose(model, seed: int = 0, n_candidates: int = 20000,
     simulator calls -- every evaluation is on the surrogate.
     """
     rng = np.random.default_rng(seed)
-    C = rng.uniform(*RATIO_BOUNDS, size=(n_candidates, N_RATIOS))
+    C = rng.uniform(*OPERATING_RATIO_BOUNDS, size=(n_candidates, N_RATIOS))
     P = model.predict(C)
     feasible = (P[:, 0] >= MIN_DELIVERY_BAR) & (P[:, 1] <= MAOP_BAR)
     if feasible.any():
@@ -306,7 +306,7 @@ def gbt_propose(model, seed: int = 0, n_candidates: int = 20000,
         method="Nelder-Mead",
         options={"maxiter": 400, "xatol": 1e-3, "fatol": 1e-6},
     )
-    x = np.clip(res.x, *RATIO_BOUNDS)
+    x = np.clip(res.x, *OPERATING_RATIO_BOUNDS)
     if objective(x) > start:
         x = np.asarray(x0, dtype=float)
     return x
@@ -371,7 +371,7 @@ def optimise_random_search(n_samples: int = 200, seed: int = 0, sim=simulate):
     """Same simulator budget, no model. The honest control."""
     t0 = time.perf_counter()
     rng = np.random.default_rng(seed)
-    X = rng.uniform(*RATIO_BOUNDS, size=(n_samples, N_RATIOS))
+    X = rng.uniform(*OPERATING_RATIO_BOUNDS, size=(n_samples, N_RATIOS))
 
     best = None
     for row in X:
@@ -468,7 +468,7 @@ def optimise_surrogate_adaptive(n_init: int = 40, rounds: int = 8, per_round: in
             lambda r: predicted(r)[2],
             start,
             method="SLSQP",
-            bounds=[RATIO_BOUNDS] * N_RATIOS,
+            bounds=[OPERATING_RATIO_BOUNDS] * N_RATIOS,
             constraints=[
                 {"type": "ineq", "fun": delivery_lcb},
                 {"type": "ineq", "fun": maop_ucb},
@@ -483,8 +483,8 @@ def optimise_surrogate_adaptive(n_init: int = 40, rounds: int = 8, per_round: in
         start = res.x
 
         rng = np.random.default_rng(seed + 100 + k)
-        scale = 0.08 * (RATIO_BOUNDS[1] - RATIO_BOUNDS[0]) * (0.75 ** k)
-        new_X = np.clip(res.x + rng.normal(0.0, scale, size=(per_round, N_RATIOS)), *RATIO_BOUNDS)
+        scale = 0.08 * (OPERATING_RATIO_BOUNDS[1] - OPERATING_RATIO_BOUNDS[0]) * (0.75 ** k)
+        new_X = np.clip(res.x + rng.normal(0.0, scale, size=(per_round, N_RATIOS)), *OPERATING_RATIO_BOUNDS)
         new_y = np.array([_evaluate(row, sim) for row in new_X])
         calls += per_round
         X = np.vstack([X, new_X])

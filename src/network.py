@@ -78,10 +78,91 @@ def pipe_resistance(length_km: float, diameter_m: float) -> float:
 RESISTANCE = np.array([pipe_resistance(L, D) for L, D in PIPES])
 
 
-def station_power_mw(ratios) -> np.ndarray:
-    """Compression power of each station, MW."""
+# ---- compressor map: surge line and efficiency island -----------------------
+# Roadmap item 8.
+#
+# Until now a station's power was POWER_COEF * Q * (r^HEAD_EXP - 1), with the
+# machine's efficiency folded into POWER_COEF: every ratio was available at the
+# same cost. A real centrifugal machine has a map, and two features of it matter
+# to this benchmark.
+#
+#   * The surge line. Below a minimum flow for its head the impeller stalls and
+#     the machine surges. The line is a ratio-versus-flow limit that rises with
+#     flow, and operation has to stay a margin below it. The margin is defined
+#     the way a station engineer defines it, r_surge(Q) / r - 1, and
+#     SURGE_MARGIN_MIN is the fraction of head kept in hand.
+#   * The efficiency island. Isentropic efficiency peaks at a design ratio and
+#     falls off quadratically away from it, so the same head costs more shaft
+#     power once a station is pushed off design. That is what stops the optimum
+#     from loading a single station: the map charges for it.
+#
+# At the design point (Q = Q_MMSCMD, r = MAP_R_DESIGN) the efficiency factor is
+# exactly 1.0, so the map reduces to the old power relation there and the
+# numbers move only where an operating point leaves the island.
+#
+# Throughput is fixed at Q_MMSCMD here, so the surge line collapses to a
+# constant ratio cap -- SURGE_R_MAX. The flow dependence is written out in full
+# anyway: item 9 sweeps demand, and then it stops being constant.
+MAP_Q_DESIGN = Q_MMSCMD          # flow the map was characterised at
+MAP_R_DESIGN = 1.30              # pressure ratio at the efficiency peak
+MAP_ETA_DESIGN = 0.82            # isentropic efficiency at that peak
+MAP_ETA_CURVATURE = 0.35         # efficiency lost per (ratio - peak ratio)^2
+MAP_ETA_FLOW_PENALTY = 0.02      # efficiency lost per (flow / design flow - 1)^2
+MAP_R_PEAK_FLOW_EXP = 0.15       # the peak ratio drifts up with flow
+SURGE_R_REF = 1.75               # surge ratio at the design flow
+SURGE_FLOW_EXP = 0.20            # surge ratio rises with flow
+SURGE_MARGIN_MIN = 0.08          # minimum fractional margin below the surge line
+SURGE_MARGIN_TOL = 1.0e-4        # comparison slack, so the flag does not flap
+
+
+def surge_ratio(flow_mmscmd=Q_MMSCMD) -> float:
+    """Pressure ratio at which a station surges, at this throughput."""
+    return SURGE_R_REF * (float(flow_mmscmd) / MAP_Q_DESIGN) ** SURGE_FLOW_EXP
+
+
+def surge_ratio_max(flow_mmscmd=Q_MMSCMD) -> float:
+    """Highest ratio that still keeps SURGE_MARGIN_MIN in hand below surge."""
+    return surge_ratio(flow_mmscmd) / (1.0 + SURGE_MARGIN_MIN)
+
+
+# The operable envelope: the mechanical bound, capped by the surge line.
+SURGE_R_MAX = surge_ratio_max()
+OPERATING_RATIO_BOUNDS = (RATIO_BOUNDS[0], min(RATIO_BOUNDS[1], SURGE_R_MAX))
+
+
+def peak_efficiency_ratio(flow_mmscmd=Q_MMSCMD) -> float:
+    """Ratio at which the stage is most efficient, at this throughput."""
+    return MAP_R_DESIGN * (float(flow_mmscmd) / MAP_Q_DESIGN) ** MAP_R_PEAK_FLOW_EXP
+
+
+def map_efficiency(ratios, flow_mmscmd=Q_MMSCMD) -> np.ndarray:
+    """Isentropic efficiency of each station at its operating point on the map."""
     r = np.asarray(ratios, dtype=float).ravel()
-    return POWER_COEF * Q_MMSCMD * (r ** HEAD_EXP - 1.0)
+    peak = peak_efficiency_ratio(flow_mmscmd)
+    eta = (
+        MAP_ETA_DESIGN
+        - MAP_ETA_CURVATURE * (r - peak) ** 2
+        - MAP_ETA_FLOW_PENALTY * (float(flow_mmscmd) / MAP_Q_DESIGN - 1.0) ** 2
+    )
+    return np.maximum(eta, 0.05)
+
+
+def station_surge_margin(ratios, flow_mmscmd=Q_MMSCMD) -> np.ndarray:
+    """Fractional surge margin of each station: r_surge(Q) / r - 1."""
+    r = np.asarray(ratios, dtype=float).ravel()
+    return surge_ratio(flow_mmscmd) / r - 1.0
+
+
+def surge_margin(ratios, flow_mmscmd=Q_MMSCMD) -> float:
+    """The tightest surge margin in the train -- the number the constraint reads."""
+    return float(np.min(station_surge_margin(ratios, flow_mmscmd)))
+
+
+def station_power_mw(ratios, flow_mmscmd=Q_MMSCMD) -> np.ndarray:
+    """Compression power of each station, MW, at the map's isentropic efficiency."""
+    r = np.asarray(ratios, dtype=float).ravel()
+    eta = map_efficiency(r, flow_mmscmd)
+    return POWER_COEF * flow_mmscmd * (r ** HEAD_EXP - 1.0) * (MAP_ETA_DESIGN / eta)
 
 
 def driver_efficiency(ratios) -> np.ndarray:
@@ -116,6 +197,7 @@ class SimulationResult:
     max_pressure_bar: float
     feasible: bool
     fuel_mmscmd: float = 0.0
+    surge_margin: float = 0.0
     violations: list[str] = field(default_factory=list)
 
 
@@ -147,9 +229,8 @@ def simulate(ratios) -> SimulationResult:
         pressure = float(np.sqrt(radicand))
         pressures.append(pressure)
 
-    power = float(
-        POWER_COEF * Q_MMSCMD * sum(float(r) ** HEAD_EXP - 1.0 for r in ratios)
-    )
+    power = float(station_power_mw(ratios).sum())
+    margin = surge_margin(ratios)
 
     delivery = pressures[-1]
     max_p = max([SUPPLY_BAR, *pressures])
@@ -160,6 +241,8 @@ def simulate(ratios) -> SimulationResult:
         violations.append("delivery pressure below minimum")
     if max_p > MAOP_BAR + PRESSURE_TOL:
         violations.append("MAOP exceeded")
+    if margin < SURGE_MARGIN_MIN - SURGE_MARGIN_TOL:
+        violations.append(f"surge margin {margin:.3f} below {SURGE_MARGIN_MIN:.2f}")
 
     return SimulationResult(
         power_mw=power,
@@ -168,6 +251,7 @@ def simulate(ratios) -> SimulationResult:
         max_pressure_bar=max_p,
         feasible=not violations,
         fuel_mmscmd=fuel_gas_mmscmd(ratios),
+        surge_margin=margin,
         violations=violations,
     )
 
@@ -214,6 +298,7 @@ class TransientResult:
     converged: bool
     wall_time_s: float
     fuel_mmscmd: float = 0.0
+    surge_margin: float = 0.0
     violations: list[str] = field(default_factory=list)
 
 
@@ -313,15 +398,16 @@ def simulate_transient(
     pressures = np.sqrt(u)[segments_per_pipe - 1::segments_per_pipe]
     delivery = float(pressures[-1])
     max_p = float(max(SUPPLY_BAR, pressures.max()))
-    power = float(
-        POWER_COEF * Q_MMSCMD * sum(float(r) ** HEAD_EXP - 1.0 for r in ratios)
-    )
+    power = float(station_power_mw(ratios).sum())
+    margin = surge_margin(ratios)
 
     violations: list[str] = []
     if delivery < MIN_DELIVERY_BAR - PRESSURE_TOL:
         violations.append("delivery pressure below minimum")
     if max_p > MAOP_BAR + PRESSURE_TOL:
         violations.append("MAOP exceeded")
+    if margin < SURGE_MARGIN_MIN - SURGE_MARGIN_TOL:
+        violations.append(f"surge margin {margin:.3f} below {SURGE_MARGIN_MIN:.2f}")
 
     return TransientResult(
         power_mw=power,
@@ -334,6 +420,7 @@ def simulate_transient(
         converged=converged,
         wall_time_s=wall,
         fuel_mmscmd=fuel_gas_mmscmd(ratios),
+        surge_margin=margin,
         violations=violations,
     )
 
@@ -380,6 +467,7 @@ class BranchedResult:
     split_node_bar: float
     max_pressure_bar: float
     feasible: bool
+    surge_margin: float = 0.0
     violations: list[str] = field(default_factory=list)
     wall_time_s: float = 0.0
     backend: str = "steady"
@@ -417,10 +505,11 @@ def _score_branched(x, split_node_bar, max_pressure_bar) -> BranchedResult:
             violations.append(f"delivery {name} below {p_min:.0f} bar")
     if max_pressure_bar > MAOP_BAR + PRESSURE_TOL:
         violations.append("MAOP exceeded")
+    margin = surge_margin(ratios)
+    if margin < SURGE_MARGIN_MIN - SURGE_MARGIN_TOL:
+        violations.append(f"surge margin {margin:.3f} below {SURGE_MARGIN_MIN:.2f}")
 
-    power = float(
-        POWER_COEF * Q_MMSCMD * sum(float(r) ** HEAD_EXP - 1.0 for r in ratios)
-    )
+    power = float(station_power_mw(ratios).sum())
     return BranchedResult(
         power_mw=power,
         fuel_mmscmd=fuel_gas_mmscmd(ratios),
@@ -430,6 +519,7 @@ def _score_branched(x, split_node_bar, max_pressure_bar) -> BranchedResult:
         split_node_bar=float(split_node_bar),
         max_pressure_bar=float(max_pressure_bar),
         feasible=not violations,
+        surge_margin=margin,
         violations=violations,
     )
 
