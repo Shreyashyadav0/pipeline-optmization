@@ -36,6 +36,7 @@ from src.network import (                       # noqa: E402
 )
 from src.optimize import (                      # noqa: E402
     TRADEOFF_WEIGHTS,
+    demand_sweep,
     fuel_tradeoff_curve,
     optimise_branched,
     optimise_true,
@@ -60,6 +61,7 @@ OUT = ROOT / "results" / "results.csv"
 TRADEOFF_OUT = ROOT / "results" / "fuel_tradeoff.csv"
 SWEEP_OUT = ROOT / "results" / "budget_sweep.csv"
 SWEEP_PNG = ROOT / "results" / "budget_sweep.png"
+DEMAND_OUT = ROOT / "results" / "demand_sweep.csv"
 FIELDS = [
     "method",
     "power_mw",
@@ -244,6 +246,15 @@ def main() -> None:
     runs.extend([branched, branched_fixed])
     runs.append(branched_transient_check(branched["ratios"]))
 
+    # Item 9: the demand sweep. The single-line optimum is re-derived at 3, 5
+    # and 7 MMSCMD rather than scaled, because the pipe drops go as Q^2 while
+    # the surge cap goes as Q^0.20 -- so the cap loosens and the delivery
+    # constraint tightens as demand rises, and the ratios move for both
+    # reasons. Steady model: the sweep is an analysis of the operating point,
+    # and three SLSQP runs at microseconds a call cost a fraction of a second.
+    demand_rows = demand_sweep()
+    runs.extend(demand_rows)
+
     # Item 6: the training budget. Fit the GP at each budget, optimise the
     # surrogate, and score the point it chose on this run's simulator, so every
     # point of the curve is measured against the same direct optimum as every
@@ -313,6 +324,50 @@ def main() -> None:
                 }
             )
 
+    # Item 9: the demand sweep as data.
+    with DEMAND_OUT.open("w", newline="") as fh:
+        writer = csv.DictWriter(
+            fh,
+            fieldnames=[
+                "demand_mmscmd",
+                "power_mw",
+                "fuel_mmscmd",
+                "fuel_pct_of_throughput",
+                "delivery_bar",
+                "max_pressure_bar",
+                "feasible",
+                "surge_cap",
+                "cap_binding",
+                "simulator_calls",
+                "wall_time_s",
+                "ratios",
+                "detail",
+            ],
+        )
+        writer.writeheader()
+        for row in demand_rows:
+            writer.writerow(
+                {
+                    "demand_mmscmd": row["demand_mmscmd"],
+                    "power_mw": row["power_mw"],
+                    "fuel_mmscmd": row["fuel_mmscmd"],
+                    "fuel_pct_of_throughput": 100.0
+                    * row["fuel_mmscmd"]
+                    / row["demand_mmscmd"],
+                    "delivery_bar": row["delivery_bar"],
+                    "max_pressure_bar": row["max_pressure_bar"],
+                    "feasible": row["feasible"],
+                    "surge_cap": row["surge_cap"],
+                    "cap_binding": row["cap_binding"],
+                    "simulator_calls": row["simulator_calls"],
+                    "wall_time_s": row["wall_time_s"],
+                    "ratios": np.array2string(
+                        np.asarray(row["ratios"]), precision=5
+                    ),
+                    "detail": row["detail"],
+                }
+            )
+
     # Item 6: the learning curve as data, then as a figure.
     with SWEEP_OUT.open("w", newline="") as fh:
         writer = csv.DictWriter(
@@ -362,7 +417,8 @@ def main() -> None:
             )
     plotted = plot_budget_sweep(sweep, SWEEP_PNG, backend)
 
-    print(f"wrote {OUT.relative_to(ROOT)} and {TRADEOFF_OUT.relative_to(ROOT)}")
+    print(f"wrote {OUT.relative_to(ROOT)}, {TRADEOFF_OUT.relative_to(ROOT)} and "
+          f"{DEMAND_OUT.relative_to(ROOT)}")
     print(
         f"mode: {'slow (transient, ~0.5 s/call)' if slow else 'fast (steady analytic)'}"
         f", budget: {budget} calls, total wall clock: {total:.1f} s\n"
@@ -416,6 +472,27 @@ def main() -> None:
         f"({branched_fixed['power_mw'] - branched['power_mw']:+.4f} MW, "
         f"{100.0 * (branched_fixed['power_mw'] - branched['power_mw']) / branched['power_mw']:+.2f}%)"
     )
+
+    # Item 9: how the optimum moves with demand.
+    print()
+    print("demand sweep (single-line optimum re-derived at each throughput):")
+    dhead = (
+        f"{'Q_MMSCMD':>8s} {'power_MW':>9s} {'fuel_MMSCMD':>12s} {'delivery':>9s} "
+        f"{'peak':>7s} {'cap':>6s} {'r0':>6s} {'r1':>6s} {'r2':>6s} {'ok':>4s}"
+    )
+    print(dhead)
+    print("-" * len(dhead))
+    for row in demand_rows:
+        ratios = np.asarray(row["ratios"])
+        print(
+            f"{row['demand_mmscmd']:8.1f} {row['power_mw']:9.4f} "
+            f"{row['fuel_mmscmd']:12.6f} {row['delivery_bar']:9.2f} "
+            f"{row['max_pressure_bar']:7.2f} {row['surge_cap']:6.3f} "
+            f"{ratios[0]:6.3f} {ratios[1]:6.3f} {ratios[2]:6.3f} "
+            f"{str(row['feasible']):>4s}"
+        )
+    for row in demand_rows:
+        print(f"  {row['method']}: {row['detail']}")
 
     # Item 6: power error against cost, one row per training budget.
     print()

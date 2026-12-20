@@ -127,7 +127,20 @@ def surge_ratio_max(flow_mmscmd=Q_MMSCMD) -> float:
 
 # The operable envelope: the mechanical bound, capped by the surge line.
 SURGE_R_MAX = surge_ratio_max()
-OPERATING_RATIO_BOUNDS = (RATIO_BOUNDS[0], min(RATIO_BOUNDS[1], SURGE_R_MAX))
+
+
+def operating_ratio_bounds(demand_mmscmd=Q_MMSCMD) -> tuple[float, float]:
+    """Ratio bounds at a given throughput: mechanical bound, capped by surge.
+
+    The surge ratio rises as Q^0.20, so the cap loosens with demand -- 1.463 at
+    3 MMSCMD, 1.620 at the 5 MMSCMD design point, 1.733 at 7 -- but it never
+    passes the mechanical bound of 1.8. Item 9's demand sweep is where the flow
+    dependence stops being a constant.
+    """
+    return (RATIO_BOUNDS[0], min(RATIO_BOUNDS[1], surge_ratio_max(demand_mmscmd)))
+
+
+OPERATING_RATIO_BOUNDS = operating_ratio_bounds()
 
 
 def peak_efficiency_ratio(flow_mmscmd=Q_MMSCMD) -> float:
@@ -172,21 +185,21 @@ def driver_efficiency(ratios) -> np.ndarray:
     return DRIVER_ETA_DESIGN - DRIVER_ETA_FALLOFF * off_design ** 2
 
 
-def station_fuel_mmscmd(ratios) -> np.ndarray:
+def station_fuel_mmscmd(ratios, flow_mmscmd=Q_MMSCMD) -> np.ndarray:
     """Fuel gas burnt by each station's driver, MMSCMD.
 
     power[MW] = mdot[kg/s] * LHV[MJ/kg] * eta, so the fuel flow follows from
     the power the station delivers and the efficiency it delivers it at.
     """
-    power = station_power_mw(ratios)
+    power = station_power_mw(ratios, flow_mmscmd)
     eta = driver_efficiency(ratios)
     mdot = power * 1.0e6 / (LHV_MJ_PER_KG * 1.0e6 * eta)   # kg/s
     return mdot * SECONDS_PER_DAY / GAS_DENSITY_KG_PER_M3 / 1.0e6
 
 
-def fuel_gas_mmscmd(ratios) -> float:
+def fuel_gas_mmscmd(ratios, flow_mmscmd=Q_MMSCMD) -> float:
     """Total fuel gas consumed by the three drivers, MMSCMD."""
-    return float(station_fuel_mmscmd(ratios).sum())
+    return float(station_fuel_mmscmd(ratios, flow_mmscmd).sum())
 
 
 @dataclass
@@ -201,8 +214,15 @@ class SimulationResult:
     violations: list[str] = field(default_factory=list)
 
 
-def simulate(ratios) -> SimulationResult:
-    """Run the network for a vector of compressor pressure ratios."""
+def simulate(ratios, demand_mmscmd=Q_MMSCMD) -> SimulationResult:
+    """Run the network for a vector of compressor pressure ratios.
+
+    `demand_mmscmd` is the throughput the line carries. It scales the pipe
+    pressure drops as Q^2, the station power and fuel linearly in Q, and the
+    surge line as Q^0.20, so the operating point moves with it. The default is
+    the design flow, which reproduces the single-demand numbers exactly.
+    """
+    q = float(demand_mmscmd)
     ratios = np.asarray(ratios, dtype=float).ravel()
     if ratios.size != len(STATION_PIPE_INDEX):
         raise ValueError(f"expected {len(STATION_PIPE_INDEX)} ratios, got {ratios.size}")
@@ -219,7 +239,7 @@ def simulate(ratios) -> SimulationResult:
                 violations.append(f"ratio {i} outside bounds")
             pressure *= r
 
-        radicand = pressure ** 2 - R * Q_MMSCMD ** 2
+        radicand = pressure ** 2 - R * q ** 2
         if radicand <= _RADICAND_FLOOR:
             collapsed = True
             pressure = 0.0
@@ -229,8 +249,8 @@ def simulate(ratios) -> SimulationResult:
         pressure = float(np.sqrt(radicand))
         pressures.append(pressure)
 
-    power = float(station_power_mw(ratios).sum())
-    margin = surge_margin(ratios)
+    power = float(station_power_mw(ratios, q).sum())
+    margin = surge_margin(ratios, q)
 
     delivery = pressures[-1]
     max_p = max([SUPPLY_BAR, *pressures])
@@ -250,7 +270,7 @@ def simulate(ratios) -> SimulationResult:
         pressures=pressures,
         max_pressure_bar=max_p,
         feasible=not violations,
-        fuel_mmscmd=fuel_gas_mmscmd(ratios),
+        fuel_mmscmd=fuel_gas_mmscmd(ratios, q),
         surge_margin=margin,
         violations=violations,
     )
@@ -325,6 +345,7 @@ def simulate_transient(
     dt_days: float = TRANSIENT_DT_DAYS,
     max_steps: int = TRANSIENT_MAX_STEPS,
     tol: float = TRANSIENT_TOL,
+    demand_mmscmd: float = Q_MMSCMD,
 ) -> TransientResult:
     """Line-pack transient: march the packed line to its steady operating point.
 
@@ -336,6 +357,7 @@ def simulate_transient(
 
     t_start = time.perf_counter()
 
+    q_demand = float(demand_mmscmd)
     ratios = np.asarray(ratios, dtype=float).ravel()
     if ratios.size != len(STATION_PIPE_INDEX):
         raise ValueError(f"expected {len(STATION_PIPE_INDEX)} ratios, got {ratios.size}")
@@ -358,7 +380,7 @@ def simulate_transient(
 
     while steps < max_steps:
         t = steps * dt_days
-        q_out[-1] = Q_MMSCMD * min(1.0, t / TRANSIENT_RAMP_DAYS)
+        q_out[-1] = q_demand * min(1.0, t / TRANSIENT_RAMP_DAYS)
 
         # Picard sweeps: refresh the segment conductances from the latest state.
         for _ in range(3):
@@ -398,8 +420,8 @@ def simulate_transient(
     pressures = np.sqrt(u)[segments_per_pipe - 1::segments_per_pipe]
     delivery = float(pressures[-1])
     max_p = float(max(SUPPLY_BAR, pressures.max()))
-    power = float(station_power_mw(ratios).sum())
-    margin = surge_margin(ratios)
+    power = float(station_power_mw(ratios, q_demand).sum())
+    margin = surge_margin(ratios, q_demand)
 
     violations: list[str] = []
     if delivery < MIN_DELIVERY_BAR - PRESSURE_TOL:
@@ -473,20 +495,25 @@ class BranchedResult:
     backend: str = "steady"
 
 
-def branch_deliveries(split_node_bar: float, split: float) -> np.ndarray:
+def branch_deliveries(
+    split_node_bar: float, split: float, demand_mmscmd: float = Q_MMSCMD
+) -> np.ndarray:
     """Pressure at each branch's delivery point for a fork pressure and a split."""
-    flows = np.array([split, 1.0 - split]) * Q_MMSCMD
+    flows = np.array([split, 1.0 - split]) * float(demand_mmscmd)
     radicand = split_node_bar ** 2 - BRANCH_RESISTANCE * flows ** 2
     return np.sqrt(np.maximum(radicand, 0.0))
 
 
-def _score_branched(x, split_node_bar, max_pressure_bar) -> BranchedResult:
+def _score_branched(
+    x, split_node_bar, max_pressure_bar, demand_mmscmd: float = Q_MMSCMD
+) -> BranchedResult:
     """Assemble a branched result from the trunk's fork pressure and peak."""
     x = np.asarray(x, dtype=float).ravel()
+    q = float(demand_mmscmd)
     ratios = x[:-1]
     split = float(x[-1])
 
-    deliveries = branch_deliveries(split_node_bar, split)
+    deliveries = branch_deliveries(split_node_bar, split, q)
     violations: list[str] = []
     if ratios.size != len(STATION_PIPE_INDEX):
         raise ValueError(
@@ -505,14 +532,14 @@ def _score_branched(x, split_node_bar, max_pressure_bar) -> BranchedResult:
             violations.append(f"delivery {name} below {p_min:.0f} bar")
     if max_pressure_bar > MAOP_BAR + PRESSURE_TOL:
         violations.append("MAOP exceeded")
-    margin = surge_margin(ratios)
+    margin = surge_margin(ratios, q)
     if margin < SURGE_MARGIN_MIN - SURGE_MARGIN_TOL:
         violations.append(f"surge margin {margin:.3f} below {SURGE_MARGIN_MIN:.2f}")
 
-    power = float(station_power_mw(ratios).sum())
+    power = float(station_power_mw(ratios, q).sum())
     return BranchedResult(
         power_mw=power,
-        fuel_mmscmd=fuel_gas_mmscmd(ratios),
+        fuel_mmscmd=fuel_gas_mmscmd(ratios, q),
         split=split,
         deliveries=[float(d) for d in deliveries],
         delivery_bar=float(deliveries.min()),
@@ -524,8 +551,9 @@ def _score_branched(x, split_node_bar, max_pressure_bar) -> BranchedResult:
     )
 
 
-def simulate_branched(x) -> BranchedResult:
+def simulate_branched(x, demand_mmscmd: float = Q_MMSCMD) -> BranchedResult:
     """Run the branched network for (r0, r1, r2, split) on the steady model."""
+    q = float(demand_mmscmd)
     x = np.asarray(x, dtype=float).ravel()
     if x.size != N_DECISION:
         raise ValueError(f"expected {N_DECISION} decisions, got {x.size}")
@@ -537,7 +565,7 @@ def simulate_branched(x) -> BranchedResult:
     for i, R in enumerate(RESISTANCE):
         if i in STATION_PIPE_INDEX:
             pressure *= float(ratios[STATION_PIPE_INDEX.index(i)])
-        radicand = pressure ** 2 - R * Q_MMSCMD ** 2
+        radicand = pressure ** 2 - R * q ** 2
         if radicand <= _RADICAND_FLOOR:
             collapsed = True
             pressure = 0.0
@@ -547,7 +575,7 @@ def simulate_branched(x) -> BranchedResult:
         pressures.append(pressure)
 
     result = _score_branched(
-        x, pressures[-1], max([SUPPLY_BAR, *pressures])
+        x, pressures[-1], max([SUPPLY_BAR, *pressures]), q
     )
     if collapsed:
         result.violations.insert(0, "pressure collapse")
@@ -556,7 +584,9 @@ def simulate_branched(x) -> BranchedResult:
     return result
 
 
-def simulate_branched_transient(x, **kwargs) -> BranchedResult:
+def simulate_branched_transient(
+    x, demand_mmscmd: float = Q_MMSCMD, **kwargs
+) -> BranchedResult:
     """The branched network with the trunk solved as a line-pack transient.
 
     The fork and the two branches are passive at steady state, so the branch
@@ -569,8 +599,10 @@ def simulate_branched_transient(x, **kwargs) -> BranchedResult:
     x = np.asarray(x, dtype=float).ravel()
     if x.size != N_DECISION:
         raise ValueError(f"expected {N_DECISION} decisions, got {x.size}")
-    run = simulate_transient(x[:-1], **kwargs)
-    result = _score_branched(x, run.delivery_bar, run.max_pressure_bar)
+    run = simulate_transient(x[:-1], demand_mmscmd=demand_mmscmd, **kwargs)
+    result = _score_branched(
+        x, run.delivery_bar, run.max_pressure_bar, demand_mmscmd
+    )
     if not run.converged:
         result.violations.append("transient did not converge")
         result.feasible = False

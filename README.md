@@ -27,7 +27,7 @@ This repo is a **scaffold and a benchmark**, not a study of any real pipeline. S
 
 Surrogate fit on held-out data at n=100, on the same sample and the same 80/20 split: the GP gets R² = 0.995 for power, 0.971 for delivery pressure, 0.948 for peak pressure; gradient-boosted trees get 0.954 / 0.969 / 0.898. Mean held-out absolute error: GP 0.037 MW, 3.27 bar, 1.15 bar; trees 0.151 MW, 3.89 bar, 1.67 bar. The GP's nominal 90% interval on delivery pressure covers 85% of the held-out points at a mean half-width of 4.81 bar.
 
-The training-budget sweep (item 6) adds one row per budget to `results/results.csv` and writes the full curve to `results/budget_sweep.csv` and `results/budget_sweep.png`; it is read off in its own section below.
+The training-budget sweep (item 6) adds one row per budget to `results/results.csv` and writes the full curve to `results/budget_sweep.csv` and `results/budget_sweep.png`; it is read off in its own section below. The demand sweep (item 9) adds three rows, one per throughput, to `results/results.csv` and writes the full table to `results/demand_sweep.csv`; it is read off below too.
 
 Fast mode is still there for method development: `python scripts/run_benchmark.py --fast` runs the same methods on the analytic steady model with the 200-call budget.
 
@@ -259,6 +259,52 @@ at the capped power optimum and only 0.8 and 1.0 move off it. That is the map do
 its job, not a regression — but it is why `results/fuel_tradeoff.csv` now holds four
 identical rows.
 
+### Item 9: demand, and how the optimum moves with it
+
+Everything above runs at one throughput, 5 MMSCMD. Item 9 asks what happens at
+3 and at 7. The answer is not a scaling: demand enters the model in two places
+that pull in opposite directions. The pipe drops go as Q², so a higher demand
+costs more pressure for the same steel; the surge line goes as Q^0.20, so the
+ratio cap that item 8 imposed *loosens* as demand rises — 1.463 at 3 MMSCMD,
+1.620 at 5, 1.733 at 7. `simulate()`, `simulate_transient()`, `simulate_branched()`
+and `optimise_true()` now all take a `demand_mmscmd`, and `demand_sweep()` in
+`src/optimize.py` re-derives the optimum at each demand. The three rows are in
+`results/results.csv`; the full table, with the cap and its state, is in
+`results/demand_sweep.csv`.
+
+| Demand (MMSCMD) | Power (MW) | Fuel (MMSCMD) | Delivery (bar) | Peak (bar) | Surge cap | r0 | r1 | r2 | Cap state |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---|
+| 3 | 0.208 | 0.00139 | 30.00 | 52.5 | 1.463 | 1.103 | 1.000 | 1.000 | slack (margin 43%) |
+| 5 | **1.976** | 0.01398 | 30.00 | 75.9 | 1.620 | 1.620 | 1.036 | 1.000 | binding at r0 |
+| 7 | 6.591 | 0.04957 | 30.00 | 77.1 | 1.733 | 1.733 | 1.733 | 1.112 | binding at r0 and r1 |
+
+The ratios move for both reasons. At 3 MMSCMD the line needs very little boost
+and the surge cap is nowhere near it — one station at 1.103 and the other two at
+their 1.000 floor deliver the contract with a 43% margin, so item 8's map is not
+the binding physics at low demand. At 5 MMSCMD the cap is exactly what stops the
+optimum, at 8.0% margin, and the boost it cannot take moves to station 2
+(1.036). At 7 MMSCMD the first *two* stations sit on the raised cap of 1.733 and
+the third has to carry the rest at 1.112, because the pressure drop has grown
+faster than the cap did.
+
+Power per MMSCMD rises 0.069 → 0.395 → 0.942 MW, a factor of 13.6 across the
+sweep, while total power rises 0.208 → 1.976 → 6.591 MW (31.6×). So the last two
+MMSCMD cost 4.6 MW against the first five's 2.0 MW: a line sized for 5 cannot be
+asked for 7 without paying roughly 3.3× the compression. Fuel per MMSCMD rises
+slightly faster still (0.046% → 0.279% → 0.708% of throughput) because at 1.733
+the drivers sit past the 1.35 design knee, where thermal efficiency has fallen
+from 0.36 to about 0.32. That is the item 3 trade-off reappearing as a function
+of demand rather than of weighting.
+
+Two caveats on the numbers. At 7 MMSCMD only 0.15% of the operable envelope is
+feasible — the line is close to its MAOP and the collapse region is large — so
+the sweep optimises from the cheapest few of a short random scan as well as from
+the previous scenario's optimum, and keeps the best feasible result; a single
+continuation start walks down into the collapse, where power is zero and the
+contract is broken. The sweep is stable across seeds (checked at eight), and its
+5 MMSCMD row reproduces the design point exactly, which is the check that making
+demand a parameter did not move the baseline.
+
 ### The honest caveat
 
 Direct SLSQP still wins on solution quality, and here it also wins on cost: with the surge cap in place it needs 90 calls, fewer than the 100-call budget every surrogate row is given, so no surrogate can undercut it. What slow mode shows is narrower than "surrogates pay": at this problem size a surrogate pays back its sampling budget only if the direct method needs several times more calls than the surrogate's fixed budget, and here it needs fewer. The 200-call fast-mode run is dominated by surrogate training time (1.9 s), not simulation, which is why call count was the only meaningful axis there.
@@ -289,9 +335,11 @@ python scripts/run_benchmark.py --fast   # steady model, ~5 s
 ```
 
 Writes `results/results.csv`, `results/fuel_tradeoff.csv`, `results/budget_sweep.csv`,
-`results/budget_sweep.png` and prints the tables above, including the GP's
-delivery-pressure predictive interval and the training-budget sweep. Everything is
-seeded, so the operating points are stable; wall-clock columns vary with the machine and with load.
+`results/budget_sweep.png` and `results/demand_sweep.csv`, and prints the tables
+above, including the GP's delivery-pressure predictive interval, the
+training-budget sweep and the demand sweep. Everything is seeded, so the
+operating points are stable; wall-clock columns vary with the machine and with
+load.
 
 ## Layout
 
@@ -300,13 +348,15 @@ src/network.py       steady-state line model, branched (two-delivery-point) vari
                      transient mode, fuel-gas model, compressor map (surge line and
                      efficiency island), constants
 src/optimize.py      SLSQP directly on the simulator, power/fuel weighted-sum sweep,
-                     SLSQP on the branched network with the flow split as a decision
+                     SLSQP on the branched network with the flow split as a decision,
+                     demand sweep (3, 5, 7 MMSCMD)
 src/surrogate.py     Latin hypercube sampling, Gaussian-process surrogate with predictive
                      intervals, naive and adaptive (confidence-bound) searches,
                      training-budget sweep and its figure
 scripts/run_benchmark.py   runs every method in slow (transient) or fast mode, writes
                      results/results.csv, results/fuel_tradeoff.csv,
-                     results/budget_sweep.csv and results/budget_sweep.png
+                     results/budget_sweep.csv, results/budget_sweep.png and
+                     results/demand_sweep.csv
 ROADMAP.md           the next twelve weeks of work
 ```
 
